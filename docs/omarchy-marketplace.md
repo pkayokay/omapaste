@@ -12,7 +12,7 @@ Optional catalog metadata on [omarchyplugins.com](https://omarchyplugins.com/). 
 | Marketplace repo | [HANCORE-linux/omarchy-plugin-marketplace](https://github.com/HANCORE-linux/omarchy-plugin-marketplace) |
 | Listing issue | [#2893](https://github.com/HANCORE-linux/omarchy-plugin-marketplace/issues/2893) (closed) |
 | Catalog page | [omarchyplugins.com](https://omarchyplugins.com/plugin.html?id=io.github.pkayokay.omapaste) |
-| Approved snapshot | `f59f7572de3c4926780de055b00a1c9ff5664f0d` (v0.3.1); pending v0.3.2 update [#4880](https://github.com/omacom/omarchy-plugin-marketplace/issues/4880) (`817e5c2a6c0080d269bad63c85719d955fc9aff9`); standard install blocked until baseline `passed` |
+| Approved snapshot | `e359b59d9b1543a6a5e72cc4f5adca64ed574067` (v0.3.2, verified [#4880](https://github.com/omacom/omarchy-plugin-marketplace/issues/4880)); standard install pending [#6425](https://github.com/omacom/omarchy-plugin-marketplace/issues/6425) |
 
 Update the **Approved snapshot** line in this file after each successful catalog promotion.
 
