@@ -96,18 +96,16 @@ arm-ignore)
   remember_ignore "$hash" "$seconds"
   ;;
 copy-text)
-  text="${1:-}"
-  hash="${2:-}"
+  hash="${1:-}"
   remember_ignore "$hash"
-  printf '%s' "$text" | wl-copy
+  wl-copy
   ;;
 paste-text)
-  text="${1:-}"
-  hash="${2:-}"
-  address="${3:-}"
-  paste_keys="${4:-auto}"
+  hash="${1:-}"
+  address="${2:-}"
+  paste_keys="${3:-auto}"
   remember_ignore "$hash"
-  printf '%s' "$text" | wl-copy
+  wl-copy
   focus_address "$address"
   send_paste "$paste_keys" "$address"
   ;;

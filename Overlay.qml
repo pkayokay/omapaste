@@ -143,6 +143,7 @@ Item {
     if (dragAnchor.armed)
       dragAnchor.armed = false
     pasteAfterHideTimer.stop()
+    pasteAfterHideTimer.usePasteProc = false
     root.reloadHistory()
     root.opened = true
     root.slide = 1.0
@@ -240,11 +241,12 @@ Item {
   }
 
   function runPendingPaste() {
-    if (!root.pendingPasteArgv)
+    if (!root.pendingPasteArgv && !pasteAfterHideTimer.usePasteProc)
       return
-    var argv = root.pendingPasteArgv
-    root.pendingPasteArgv = null
-    pasteAfterHideTimer.argv = argv
+    if (root.pendingPasteArgv) {
+      pasteAfterHideTimer.argv = root.pendingPasteArgv
+      root.pendingPasteArgv = null
+    }
     pasteAfterHideTimer.restart()
   }
 
@@ -370,15 +372,17 @@ Item {
   function copyRow(row, reorder, sync) {
     if (!row)
       return
-    var argv
-    if (row.entryType === "image")
-      argv = [root.pasteScript, "copy-image", row.path, row.mime || "image/png", row.hash || ""]
-    else
-      argv = [root.pasteScript, "copy-text", row.fullText, row.hash || ""]
-    if (sync)
-      Util.execArgv(argv)
-    else
-      Quickshell.execDetached(argv)
+    if (row.entryType === "image") {
+      var argv = [root.pasteScript, "copy-image", row.path, row.mime || "image/png", row.hash || ""]
+      if (sync)
+        Util.execArgv(argv)
+      else
+        Quickshell.execDetached(argv)
+    } else {
+      copyTextProc.textContent = row.fullText
+      copyTextProc.hash = row.hash || ""
+      copyTextProc.running = true
+    }
     if (reorder)
       root.pendingTouchIndex = row.historyIndex
   }
@@ -488,10 +492,12 @@ Item {
         row.hash || "", root.priorAddress, keys
       ]
     } else {
-      root.pendingPasteArgv = [
-        root.pasteScript, "paste-text", row.fullText, row.hash || "",
-        root.priorAddress, keys
-      ]
+      root.pendingPasteArgv = null
+      pasteTextProc.textContent = row.fullText
+      pasteTextProc.hash = row.hash || ""
+      pasteTextProc.address = root.priorAddress
+      pasteTextProc.keys = keys
+      pasteAfterHideTimer.usePasteProc = true
     }
     root.dismiss()
   }
@@ -637,6 +643,38 @@ Item {
     }
   }
 
+  Process {
+    id: copyTextProc
+    running: false
+    property string textContent: ""
+    property string hash: ""
+    stdin: StdioWriter {
+      text: copyTextProc.textContent
+    }
+    onRunningChanged: {
+      if (running) {
+        command = [root.pasteScript, "copy-text", hash]
+      }
+    }
+  }
+
+  Process {
+    id: pasteTextProc
+    running: false
+    property string textContent: ""
+    property string hash: ""
+    property string address: ""
+    property string keys: ""
+    stdin: StdioWriter {
+      text: pasteTextProc.textContent
+    }
+    onRunningChanged: {
+      if (running) {
+        command = [root.pasteScript, "paste-text", hash, address, keys]
+      }
+    }
+  }
+
   Timer {
     id: historySaveTimer
     interval: 40
@@ -649,9 +687,14 @@ Item {
     interval: root.pasteDelayMs
     repeat: false
     property var argv: []
+    property bool usePasteProc: false
     onTriggered: {
-      if (argv.length)
+      if (usePasteProc) {
+        pasteTextProc.running = true
+        usePasteProc = false
+      } else if (argv.length) {
         Quickshell.execDetached(argv)
+      }
       argv = []
     }
   }
