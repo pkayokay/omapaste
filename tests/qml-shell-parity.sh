@@ -50,7 +50,7 @@ out=$(cat "$badpng" | "$ROOT/capture.sh" "image/png" || true)
 
 # --- paste.sh copy-text writes ignore + clipboard ---
 if command -v wl-copy >/dev/null && command -v wl-paste >/dev/null; then
-  "$ROOT/paste.sh" copy-text "paste-check-body" "pastehash123"
+  printf '%s' "paste-check-body" | "$ROOT/paste.sh" copy-text "pastehash123"
   [[ -f "$STATE/qml-ignore-hash" ]] || bad "paste copy-text missing ignore-hash"
   got=$(cat "$STATE/qml-ignore-hash")
   [[ "$got" == "pastehash123" ]] && ok "paste copy-text ignore-hash" || bad "paste ignore-hash content=$got"
