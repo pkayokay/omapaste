@@ -3,6 +3,7 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
 import qs.Commons
+import qs.Commons as Omarchy
 import qs.Ui
 import "History.js" as History
 import "Config.js" as Config
@@ -49,21 +50,23 @@ Item {
 
   readonly property var activeScreen: Quickshell.screens.length > 0 ? Quickshell.screens[0] : null
 
-  // Omarchy theme tokens (Style / Color from Quickshell).
-  readonly property color background: Util.alpha(Color.background, 0.96)
-  readonly property color foreground: Color.foreground
-  readonly property color border: Util.alpha(Color.foreground, 0.10)
-  readonly property color accent: Color.accent
-  readonly property color scrim: Util.alpha(Color.background, 0.5)
-  readonly property color cardBackground: Util.alpha(Color.foreground, 0.04)
-  readonly property color cardBorder: Util.alpha(Color.foreground, 0.08)
-  readonly property color cardHeaderBackground: Util.alpha(Color.foreground, 0.07)
-  readonly property color metaColor: Util.alpha(Color.foreground, 0.70)
-  readonly property color selectedBackground: Util.alpha(Color.accent, 0.20)
-  readonly property color selectedBorder: Color.accent
-  readonly property color selectedHeaderBackground: Util.alpha(Color.foreground, 0.10)
-  readonly property string fontFamily: Style.font.menuFamily
-  readonly property string monoFamily: Style.font.resolvedFamily
+  // Quickshell also exports a Color helper (rgba/blend/…); unqualified Color
+  // hits that instead of qs.Commons.Color. Use the Omarchy alias for theme tokens.
+  property color background: Omarchy.Color.menu.background
+  property color foreground: Omarchy.Color.menu.text
+  property color border: Omarchy.Color.menu.border
+  property color scrim: Omarchy.Color.menu.scrim
+  property color accent: Omarchy.Color.menu.selectedText
+  property color selectedBackground: Omarchy.Color.menu.selectedBackground
+  property color selectedBorder: Omarchy.Color.menu.selectedBorder
+  property color selectedText: Omarchy.Color.menu.selectedText
+  property color cardBackground: Util.alpha(foreground, 0.04)
+  property color cardBorder: Util.alpha(foreground, 0.08)
+  property color cardHeaderBackground: Util.alpha(foreground, 0.07)
+  property color metaColor: Util.alpha(foreground, 0.70)
+  property color selectedHeaderBackground: Util.alpha(foreground, 0.10)
+  property string fontFamily: Style.font.menuFamily
+  property string monoFamily: Style.font.resolvedFamily
 
   NumberAnimation {
     id: slideAnim
@@ -381,6 +384,8 @@ Item {
     } else {
       copyTextProc.textContent = row.fullText
       copyTextProc.hash = row.hash || ""
+      copyTextProc.command = [root.pasteScript, "copy-text", copyTextProc.hash]
+      copyTextProc.stdinEnabled = true
       copyTextProc.running = true
     }
     if (reorder)
@@ -648,14 +653,14 @@ Item {
     running: false
     property string textContent: ""
     property string hash: ""
-    stdin: StdioWriter {
-      text: copyTextProc.textContent
+    stdinEnabled: true
+    onStarted: {
+      write(textContent)
+      textContent = ""
+      // Close stdin so wl-copy sees EOF.
+      stdinEnabled = false
     }
-    onRunningChanged: {
-      if (running) {
-        command = [root.pasteScript, "copy-text", hash]
-      }
-    }
+    onExited: stdinEnabled = true
   }
 
   Process {
@@ -665,14 +670,13 @@ Item {
     property string hash: ""
     property string address: ""
     property string keys: ""
-    stdin: StdioWriter {
-      text: pasteTextProc.textContent
+    stdinEnabled: true
+    onStarted: {
+      write(textContent)
+      textContent = ""
+      stdinEnabled = false
     }
-    onRunningChanged: {
-      if (running) {
-        command = [root.pasteScript, "paste-text", hash, address, keys]
-      }
-    }
+    onExited: stdinEnabled = true
   }
 
   Timer {
@@ -690,6 +694,11 @@ Item {
     property bool usePasteProc: false
     onTriggered: {
       if (usePasteProc) {
+        pasteTextProc.command = [
+          root.pasteScript, "paste-text", pasteTextProc.hash,
+          pasteTextProc.address, pasteTextProc.keys
+        ]
+        pasteTextProc.stdinEnabled = true
         pasteTextProc.running = true
         usePasteProc = false
       } else if (argv.length) {
@@ -1414,7 +1423,7 @@ Item {
 
           Drag.active: armed
           Drag.dragType: Drag.Automatic
-          Drag.supportedActions: Drag.CopyAction
+          Drag.supportedActions: Qt.CopyAction
           Drag.mimeData: mimeData
           Drag.source: dragAnchor
           Drag.hotSpot.x: hotSpotX
