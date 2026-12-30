@@ -10,6 +10,44 @@ var KEEP_PRESETS = [
 
 var DEFAULT_KEEP = "1d"
 var DEFAULT_MAX_ITEMS = 300
+var DEFAULT_PINBOARD = "Pinned"
+
+function shouldSeedDemo(envValue) {
+  return String(envValue || "").trim() === "1"
+}
+
+function sliceCodePoints(str, max) {
+  var s = String(str || "")
+  var out = ""
+  var count = 0
+  for (var i = 0; i < s.length && count < max; i++) {
+    var code = s.charCodeAt(i)
+    if (code >= 0xD800 && code <= 0xDBFF && i + 1 < s.length) {
+      var next = s.charCodeAt(i + 1)
+      if (next >= 0xDC00 && next <= 0xDFFF) {
+        out += s.charAt(i) + s.charAt(i + 1)
+        i++
+        count++
+        continue
+      }
+    }
+    if (code >= 0xD800 && code <= 0xDFFF)
+      continue
+    out += s.charAt(i)
+    count++
+  }
+  return out
+}
+
+function normalizeBoardName(name) {
+  var s = sliceCodePoints(String(name || "").replace(/\s+/g, " ").trim(), 24).trim()
+  if (!s.length)
+    return ""
+  var lower = s.toLowerCase()
+  if (lower === "clipboard" || lower === "history" || lower === "all")
+    return ""
+  return s
+}
 
 function keepByKey(key) {
   var k = String(key || "")
@@ -68,6 +106,8 @@ function isExpired(entry, nowSecs) {
   var e = normalizeEntry(entry)
   if (!e)
     return true
+  if (e.board)
+    return false
   if (e.keep_until === null || e.keep_until === undefined)
     return false
   var until = Number(e.keep_until)
@@ -149,6 +189,7 @@ function normalizeEntry(value) {
   if (!value || typeof value !== "object")
     return null
 
+  var board = normalizeBoardName(value.board)
   var type = String(value.type || "")
   if (type === "text") {
     var text = String(value.text || "")
@@ -162,10 +203,11 @@ function normalizeEntry(value) {
       hash: String(value.hash || ""),
       ts: Number(value.ts || 0),
       kind: String(value.kind || "Text"),
-      keep: String(value.keep || DEFAULT_KEEP),
-      chars: text.length
+      keep: board ? "forever" : String(value.keep || DEFAULT_KEEP),
+      chars: text.length,
+      board: board
     }
-    if (value.keep_until === null)
+    if (board || value.keep_until === null)
       te.keep_until = null
     else if (value.keep_until !== undefined)
       te.keep_until = Number(value.keep_until)
@@ -185,10 +227,11 @@ function normalizeEntry(value) {
       hash: String(value.hash || ""),
       ts: Number(value.ts || 0),
       kind: String(value.kind || "Image"),
-      keep: String(value.keep || DEFAULT_KEEP),
-      chars: 0
+      keep: board ? "forever" : String(value.keep || DEFAULT_KEEP),
+      chars: 0,
+      board: board
     }
-    if (value.keep_until === null)
+    if (board || value.keep_until === null)
       ie.keep_until = null
     else if (value.keep_until !== undefined)
       ie.keep_until = Number(value.keep_until)
@@ -226,7 +269,7 @@ function managedImagePathsOnly(paths, imageDir) {
   return out
 }
 
-function entryKey(entry) {
+function baseEntryKey(entry) {
   if (!entry)
     return ""
   if (entry.hash)
@@ -234,6 +277,218 @@ function entryKey(entry) {
   if (entry.type === "image")
     return "image:" + String(entry.path || "")
   return "text:" + String(entry.text || "")
+}
+
+function entryKey(entry) {
+  if (!entry)
+    return ""
+  return JSON.stringify([normalizeBoardName(entry.board), baseEntryKey(entry)])
+}
+
+// Cap only regular clipboard history to maxItems; pinned clips are never evicted.
+function capHistory(history, limit) {
+  var max = limit === undefined || limit === null ? DEFAULT_MAX_ITEMS : Number(limit)
+  if (isNaN(max) || max < 1)
+    max = DEFAULT_MAX_ITEMS
+  var values = Array.isArray(history) ? history : []
+  var out = []
+  var unpinnedCount = 0
+  for (var i = 0; i < values.length; i++) {
+    var entry = normalizeEntry(values[i])
+    if (!entry)
+      continue
+    if (entry.board) {
+      out.push(entry)
+    } else if (unpinnedCount < max) {
+      unpinnedCount++
+      out.push(entry)
+    }
+  }
+  return out
+}
+
+function normalizePinboards(boards, history) {
+  var seen = Object.create(null)
+  var out = []
+  var source = Array.isArray(boards) ? boards : [DEFAULT_PINBOARD]
+  for (var i = 0; i < source.length; i++) {
+    var name = normalizeBoardName(source[i])
+    if (name && !seen[name]) {
+      seen[name] = true
+      out.push(name)
+    }
+  }
+  var values = Array.isArray(history) ? history : []
+  for (var j = 0; j < values.length; j++) {
+    var entry = values[j]
+    var b = entry ? normalizeBoardName(entry.board) : ""
+    if (b && !seen[b]) {
+      seen[b] = true
+      out.push(b)
+    }
+  }
+  return out
+}
+
+function parsePinboards(raw, history) {
+  if (raw === undefined || raw === null || !String(raw).trim().length)
+    return normalizePinboards([DEFAULT_PINBOARD], history)
+  try {
+    var parsed = JSON.parse(String(raw))
+    if (Array.isArray(parsed))
+      return normalizePinboards(parsed, history)
+  } catch (e) {}
+  return normalizePinboards([DEFAULT_PINBOARD], history)
+}
+
+function boardsForEntry(history, entry) {
+  var target = baseEntryKey(entry)
+  if (!target)
+    return []
+  var values = Array.isArray(history) ? history : []
+  var seen = Object.create(null)
+  var out = []
+  for (var i = 0; i < values.length; i++) {
+    var item = normalizeEntry(values[i])
+    if (!item || !item.board)
+      continue
+    if (baseEntryKey(item) === target && !seen[item.board]) {
+      seen[item.board] = true
+      out.push(item.board)
+    }
+  }
+  return out
+}
+
+function isPinnedTo(history, entry, boardName) {
+  var board = normalizeBoardName(boardName)
+  if (!board)
+    return false
+  return boardsForEntry(history, entry).indexOf(board) >= 0
+}
+
+function pinEntryObjectToBoard(history, entry, boardName, nowSecs) {
+  var board = normalizeBoardName(boardName)
+  var values = Array.isArray(history) ? history.slice() : []
+  var src = normalizeEntry(entry)
+  if (!board || !src)
+    return values
+  var copy = {}
+  for (var k in src) {
+    if (Object.prototype.hasOwnProperty.call(src, k))
+      copy[k] = src[k]
+  }
+  copy.board = board
+  copy.keep = "forever"
+  copy.keep_until = null
+  copy.ts = Number(nowSecs || (Date.now() / 1000))
+  var pinned = normalizeEntry(copy)
+  if (!pinned)
+    return values
+  var key = entryKey(pinned)
+  var out = [pinned]
+  for (var i = 0; i < values.length; i++) {
+    var existing = normalizeEntry(values[i])
+    if (!existing || entryKey(existing) === key)
+      continue
+    out.push(existing)
+  }
+  return out
+}
+
+function pinEntryToBoard(history, index, boardName, nowSecs) {
+  var values = Array.isArray(history) ? history : []
+  var target = Number(index)
+  if (isNaN(target) || target < 0 || target >= values.length)
+    return values.slice()
+  return pinEntryObjectToBoard(values, values[target], boardName, nowSecs)
+}
+
+function unpinEntryFromBoard(history, entry, boardName) {
+  var board = normalizeBoardName(boardName)
+  var target = baseEntryKey(entry)
+  var values = Array.isArray(history) ? history : []
+  if (!board || !target)
+    return values.slice()
+  var out = []
+  for (var i = 0; i < values.length; i++) {
+    var item = normalizeEntry(values[i])
+    if (!item)
+      continue
+    if (item.board === board && baseEntryKey(item) === target)
+      continue
+    out.push(item)
+  }
+  return out
+}
+
+function togglePinEntry(history, index, boardName, nowSecs) {
+  var values = Array.isArray(history) ? history : []
+  var target = Number(index)
+  if (isNaN(target) || target < 0 || target >= values.length)
+    return values.slice()
+  var entry = normalizeEntry(values[target])
+  if (!entry)
+    return values.slice()
+  if (entry.board)
+    return removeEntryAt(values, target)
+  var board = normalizeBoardName(boardName) || DEFAULT_PINBOARD
+  if (isPinnedTo(values, entry, board))
+    return unpinEntryFromBoard(values, entry, board)
+  return pinEntryToBoard(values, target, board, nowSecs)
+}
+
+function renameBoardInHistory(history, oldName, newName) {
+  var from = normalizeBoardName(oldName)
+  var to = normalizeBoardName(newName)
+  var values = Array.isArray(history) ? history : []
+  if (!from || !to || from === to)
+    return values.slice()
+  var seen = Object.create(null)
+  var out = []
+  for (var i = 0; i < values.length; i++) {
+    var item = normalizeEntry(values[i])
+    if (!item)
+      continue
+    if (item.board === from)
+      item.board = to
+    var k = entryKey(item)
+    if (seen[k])
+      continue
+    seen[k] = true
+    out.push(item)
+  }
+  return out
+}
+
+function removeBoardFromHistory(history, boardName) {
+  var board = normalizeBoardName(boardName)
+  var values = Array.isArray(history) ? history : []
+  if (!board)
+    return values.slice()
+  var out = []
+  for (var i = 0; i < values.length; i++) {
+    var item = normalizeEntry(values[i])
+    if (!item || item.board === board)
+      continue
+    out.push(item)
+  }
+  return out
+}
+
+function countForBoard(history, boardName, nowSecs) {
+  var targetBoard = normalizeBoardName(boardName)
+  var values = Array.isArray(history) ? history : []
+  var now = Number(nowSecs || (Date.now() / 1000))
+  var count = 0
+  for (var i = 0; i < values.length; i++) {
+    var entry = normalizeEntry(values[i])
+    if (!entry || isExpired(entry, now))
+      continue
+    if (entry.board === targetBoard)
+      count++
+  }
+  return count
 }
 
 function parseHistory(raw) {
@@ -260,12 +515,12 @@ function addEntry(history, entry, limit, defaultKeep) {
   if (isNaN(max) || max < 1)
     max = DEFAULT_MAX_ITEMS
   if (!normalized)
-    return Array.isArray(history) ? visibleHistory(history, now).slice(0, max) : []
+    return capHistory(Array.isArray(history) ? visibleHistory(history, now) : [], max)
 
   var key = entryKey(normalized)
   var next = [normalized]
   var values = Array.isArray(history) ? history : []
-  for (var i = 0; i < values.length && next.length < max; i++) {
+  for (var i = 0; i < values.length; i++) {
     var existing = normalizeEntry(values[i])
     if (!existing || entryKey(existing) === key)
       continue
@@ -273,7 +528,7 @@ function addEntry(history, entry, limit, defaultKeep) {
       continue
     next.push(existing)
   }
-  return next
+  return capHistory(next, max)
 }
 
 function removeEntryAt(history, index) {
@@ -408,16 +663,23 @@ function visibleHistory(history, nowSecs) {
   return out
 }
 
-function displayRows(history, filter, limit, nowSecs) {
+function displayRows(history, filter, limit, nowSecs, boardName) {
   var now = Number(nowSecs || (Date.now() / 1000))
+  var targetBoard = normalizeBoardName(boardName)
   var values = Array.isArray(history) ? history : []
   var max = limit === undefined || limit === null ? 40 : Number(limit)
   if (isNaN(max) || max < 1)
     max = 40
+  var pinnedByBase = Object.create(null)
+  for (var p = 0; p < values.length; p++) {
+    var pe = normalizeEntry(values[p])
+    if (pe && pe.board)
+      pinnedByBase[baseEntryKey(pe)] = true
+  }
   var rows = []
   for (var i = 0; i < values.length && rows.length < max; i++) {
     var entry = normalizeEntry(values[i])
-    if (!entry || isExpired(entry, now) || !matchesFilter(entry, filter))
+    if (!entry || entry.board !== targetBoard || isExpired(entry, now) || !matchesFilter(entry, filter))
       continue
     rows.push({
       entryType: entry.type,
@@ -432,6 +694,8 @@ function displayRows(history, filter, limit, nowSecs) {
       chars: entry.type === "text" ? (entry.chars || String(entry.text || "").length) : 0,
       charLabel: charLabel(entry),
       ts: entry.ts || 0,
+      board: entry.board || "",
+      pinned: !!entry.board || !!pinnedByBase[baseEntryKey(entry)],
       historyIndex: i
     })
   }

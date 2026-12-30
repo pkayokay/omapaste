@@ -105,10 +105,10 @@ When you add behavior, add a test next to it (JS helpers in `History.js` / `Conf
 
 ## Invariants
 
-- **Square chrome.** Omarchy rounding is 0.
+- **Follow Omarchy theme chrome.** Use `Style.cornerRadius` and `BorderSurface` / `Border.surfaceSpec` so square (`rounding = 0`) and rounded themes both match native Omarchy overlays.
 - **Search is 28px.** Opening it replaces History in-place and must not push the card row down.
 - **Keep Super+Ctrl+V for Omarchy.**
-- **Seed only when the history DB has no rows.**
+- **No automatic demo seeding.** Fresh empty history stays empty until real copies happen (demo seeding is strictly opt-in via `OMAPASTE_SEED_DEMO=1`).
 - **Copying / dragging sets ignore-hash + ignore-until** so re-copy does not spam history; omapaste image path/URI text is never stored as a clip.
 - **Drag unmaps the overlay** so drops reach apps below.
 

@@ -10,16 +10,12 @@ Theme, terminal, font, prompt, and clock will not match a prior PNG. That is fin
 
 ## Seeds (QML)
 
-The bar in the shot is a fresh seed, not live history. Clips come from `seedClips` / `seedImagePaths` in `Service.qml`. Seed only runs when the SQLite DB has no rows:
+The bar in the shot is a fresh opt-in demo seed, not live history. Clips come from `seedClips` / `seedImagePaths` in `Service.qml` when `OMAPASTE_SEED_DEMO=1` is set on an empty SQLite DB. Because `omarchy restart shell` launches via the compositor's session environment, run an isolated shell instance with a temporary state dir instead:
 
 ```bash
 # Dev plugin checkout (this repo):
-rm -f ~/.local/state/omapaste/history.sqlite \
-      ~/.local/state/omapaste/history.sqlite.stamp \
-      ~/.local/state/omapaste/qml-history.stage.json
-# optional: clear sample image blobs too
-rm -rf ~/.local/state/omapaste/qml-images
-omarchy restart shell
+TMP_STATE="$(mktemp -d)"
+XDG_STATE_HOME="$TMP_STATE" OMAPASTE_SEED_DEMO=1 quickshell -p "$OMARCHY_PATH/shell"
 ```
 
 Do not copy anything else before the shot. After summon you should see **History** with 7 clips (5 text seeds + 2 sample PNGs). Newest first: sample images, then the text tips/links/code.

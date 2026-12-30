@@ -32,15 +32,16 @@ Item {
   readonly property string stateHome: Quickshell.env("XDG_STATE_HOME") || (home + "/.local/state")
   readonly property string configHome: Quickshell.env("XDG_CONFIG_HOME") || (home + "/.config")
   readonly property string historyDbPath: stateHome + "/omapaste/history.sqlite"
-  readonly property string historyStagePath: stateHome + "/omapaste/qml-history.stage.json"
+  readonly property string historyStagePath: stateHome + "/omapaste/qml-history.service.stage.json"
   readonly property string historyStampPath: stateHome + "/omapaste/history.sqlite.stamp"
   readonly property string configPath: configHome + "/omapaste/qml-config.json"
   readonly property string imageDir: stateHome + "/omapaste/qml-images"
   property var history: []
   property bool historyListQueued: false
   property bool historySaveQueued: false
+  readonly property bool seedDemoEnabled: History.shouldSeedDemo(Quickshell.env("OMAPASTE_SEED_DEMO"))
 
-  // First-run sample clips when history.sqlite is empty.
+  // Opt-in demo clips (only used when OMAPASTE_SEED_DEMO=1 on an empty DB).
   readonly property var seedClips: [
     {
       type: "text",
@@ -89,7 +90,7 @@ Item {
     var parsed = History.parseHistory(raw)
     root.history = parsed
     root.historyReady = true
-    if (parsed.length === 0)
+    if (parsed.length === 0 && root.seedDemoEnabled)
       root.seedIfEmpty()
   }
 
@@ -132,13 +133,6 @@ Item {
     seedImageProc.running = true
   }
 
-  function unlinkImagePaths(paths) {
-    var safe = History.managedImagePathsOnly(paths, root.imageDir)
-    if (!safe || safe.length === 0)
-      return
-    Quickshell.execDetached(["rm", "-f"].concat(safe))
-  }
-
   function persistHistoryDb(text) {
     historyStageFile.setText(text)
     root.historySaveQueued = true
@@ -150,15 +144,13 @@ Item {
       return
     root.historySaveQueued = false
     Quickshell.execDetached(["chmod", "600", root.historyStagePath])
-    Quickshell.execDetached([root.historyScript, "save", root.historyDbPath, root.historyStagePath])
+    Quickshell.execDetached([root.historyScript, "save-clipboard", root.historyDbPath, root.historyStagePath])
   }
 
   function saveHistory() {
     var now = Date.now() / 1000
-    var before = root.history
     var pruned = History.pruneOmapasteImageRefClips(History.visibleHistory(root.history, now))
-    var capped = pruned.slice(0, root.config.max_items)
-    root.unlinkImagePaths(History.imagePathsRemoved(before, capped))
+    var capped = History.capHistory(pruned, root.config.max_items)
     root.history = capped
     root.persistHistoryDb(JSON.stringify(capped, null, 2) + "\n")
   }
@@ -309,9 +301,6 @@ Item {
         var line = text.trim()
         if (line.length)
           root.addClipboardJson(line)
-        if (root.seedImageQueue.length)
-          root.seedImageQueue.shift()
-        root.runNextSeedImage()
       }
     }
     onExited: {

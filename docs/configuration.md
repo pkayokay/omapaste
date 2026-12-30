@@ -41,4 +41,4 @@ Without a bind: `omarchy-shell shell summon io.github.pkayokay.omapaste '{}'`.
 | `~/.local/state/omapaste/qml-images/` | Stored image clips (PNG, JPEG, WebP, …) |
 | `~/.local/state/omapaste/qml-ignore-hash` | Ephemeral hash so self-copies are not re-ingested |
 
-To reset sample tips: disable the plugin, delete `history.sqlite` (and the `.stamp` / stage files if present), enable again (seeds only when the DB has no rows).
+A fresh `history.sqlite` starts empty until you copy something. To seed sample clips for demos or screenshots, start the shell with `OMAPASTE_SEED_DEMO=1` on an empty DB.

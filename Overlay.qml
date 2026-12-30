@@ -19,10 +19,23 @@ Item {
   property bool opened: false
   property bool shortcutsOpen: false
   property bool searchOpen: false
+  property bool previewOpen: false
+  property bool pinPickerOpen: false
+  property var pinPickerEntry: null
+  property string pinPickerDeferredImagePath: ""
+  property real pinPickerX: 18
   property bool kindEditing: false
   property string kindEditText: ""
   property string filterText: ""
   property int selectedIndex: 0
+  property int displayRevision: 0
+  property string activeBoard: ""
+  property var pinboards: [History.DEFAULT_PINBOARD]
+  property string lastPinTarget: History.DEFAULT_PINBOARD
+  property bool creatingBoard: false
+  property string newBoardText: ""
+  property string renamingBoard: ""
+  property string renameBoardText: ""
   property string priorAddress: ""
   property var history: []
   property var pendingPasteArgv: null
@@ -55,16 +68,35 @@ Item {
   property color background: Omarchy.Color.menu.background
   property color foreground: Omarchy.Color.menu.text
   property color border: Omarchy.Color.menu.border
+  property var borderSpec: Border.surfaceSpec("menu", "border", border, Math.max(1, Style.space(2)))
+  property var popupBorderSpec: Border.surfaceSpec("popups", "border", Omarchy.Color.popups.border, Style.normalBorderWidth)
   property color scrim: Omarchy.Color.menu.scrim
-  property color accent: Omarchy.Color.menu.selectedText
+  property color accent: Omarchy.Color.accent
   property color selectedBackground: Omarchy.Color.menu.selectedBackground
-  property color selectedBorder: Omarchy.Color.menu.selectedBorder
+  property color selectedBorder: Omarchy.Color.menu.selectedBorder.a > 0.01
+      ? Omarchy.Color.menu.selectedBorder
+      : Util.alpha(accent, 0.70)
+  property var selectedCardBorderSpec: Omarchy.Color.menu.selectedBorder.a > 0.01
+      ? Border.surfaceSpec("menu", "selected-border", selectedBorder, 2)
+      : Border.flat(selectedBorder, 2)
   property color selectedText: Omarchy.Color.menu.selectedText
-  property color cardBackground: Util.alpha(foreground, 0.04)
+  property color cardBackground: Util.alpha(foreground, 0.05)
   property color cardBorder: Util.alpha(foreground, 0.08)
+  property var cardBorderSpec: Border.flat(cardBorder, 1)
   property color cardHeaderBackground: Util.alpha(foreground, 0.07)
   property color metaColor: Util.alpha(foreground, 0.70)
-  property color selectedHeaderBackground: Util.alpha(foreground, 0.10)
+  property color selectedHeaderBackground: Util.alpha(selectedText, 0.10)
+  property color popupBackground: Util.alpha(Omarchy.Color.popups.background, Math.max(Omarchy.Color.popups.background.a, 0.96))
+  // Keep fullscreen scrim under Hyprland's blur ignore_alpha (0.3) so only
+  // the bottom bar gets frosted blur while the desktop above stays crisp.
+  readonly property real scrimMaxOpacity: scrim.a > 0.25 ? (0.25 / scrim.a) : 1.0
+  readonly property int cornerRadius: Style.cornerRadius
+  readonly property int cardRadius: cornerRadius > 0
+      ? Math.max(4, Math.min(cornerRadius, Math.round(cornerRadius * 0.75)))
+      : 0
+  readonly property int controlRadius: cornerRadius > 0
+      ? Math.max(4, Math.min(Math.floor(Style.bar.iconSlot / 2), Math.round(cornerRadius * 0.5)))
+      : 0
   property string fontFamily: Style.font.menuFamily
   property string monoFamily: Style.font.resolvedFamily
 
@@ -82,15 +114,29 @@ Item {
     }
   }
 
+  function boardClipCount(boardName) {
+    var _rev = root.displayRevision
+    return History.countForBoard(root.history, boardName, Date.now() / 1000)
+  }
+
   function clipCountLabel() {
-    var n = History.visibleHistory(root.history, Date.now() / 1000).length
+    var n = root.boardClipCount(root.activeBoard)
     return n + " clip" + (n === 1 ? "" : "s")
+  }
+
+  readonly property var activePreviewRow: {
+    var _rev = root.displayRevision
+    var idx = root.selectedIndex
+    if (!root.previewOpen || displayModel.count === 0 || idx < 0 || idx >= displayModel.count)
+      return null
+    return displayModel.get(idx)
   }
 
   function animateSlide(target, onDone) {
     var start = root.slide
     var distance = Math.abs(target - start)
-    if (distance < 0.01) {
+    var durationMs = Style.duration(Math.max(80, Math.round(220 * distance)))
+    if (distance < 0.01 || durationMs <= 0) {
       root.slide = target
       if (onDone)
         onDone()
@@ -99,7 +145,7 @@ Item {
     root.slideDoneCallback = onDone || null
     slideAnim.from = start
     slideAnim.to = target
-    slideAnim.duration = Math.max(80, Math.round(220 * distance))
+    slideAnim.duration = durationMs
     slideAnim.start()
   }
 
@@ -120,13 +166,17 @@ Item {
   readonly property string stateHome: Quickshell.env("XDG_STATE_HOME") || (home + "/.local/state")
   readonly property string configHome: Quickshell.env("XDG_CONFIG_HOME") || (home + "/.config")
   readonly property string historyDbPath: stateHome + "/omapaste/history.sqlite"
-  readonly property string historyStagePath: stateHome + "/omapaste/qml-history.stage.json"
+  readonly property string clipboardStagePath: stateHome + "/omapaste/qml-history.overlay-clip.stage.json"
+  readonly property string boardsStagePath: stateHome + "/omapaste/qml-history.overlay-boards.stage.json"
   readonly property string historyStampPath: stateHome + "/omapaste/history.sqlite.stamp"
+  readonly property string pickerGuardPath: stateHome + "/omapaste/qml-picker-image"
+  readonly property string pinboardsPath: stateHome + "/omapaste/pinboards.json"
   readonly property string configPath: configHome + "/omapaste/qml-config.json"
   readonly property string imageDir: stateHome + "/omapaste/qml-images"
   readonly property string issuesUrl: "https://github.com/pkayokay/omapaste/issues"
   property bool historyListQueued: false
-  property bool historySaveQueued: false
+  property bool clipboardSaveQueued: false
+  property bool boardsSaveQueued: false
 
   function pluginId() {
     return (root.manifest && root.manifest.id) || "io.github.pkayokay.omapaste"
@@ -135,6 +185,12 @@ Item {
   function open(payloadJson) {
     root.filterText = ""
     root.searchOpen = false
+    root.previewOpen = false
+    root.clearPinPicker()
+    root.creatingBoard = false
+    root.newBoardText = ""
+    root.renamingBoard = ""
+    root.renameBoardText = ""
     root.selectedIndex = 0
     root.shortcutsOpen = false
     root.kindEditing = false
@@ -161,6 +217,9 @@ Item {
 
   function openSearch(prefix) {
     root.commitKindEditIfNeeded()
+    root.cancelBoardEdits()
+    root.previewOpen = false
+    root.clearPinPicker()
     root.searchOpen = true
     root.shortcutsOpen = false
     if (prefix && prefix.length)
@@ -200,7 +259,10 @@ Item {
       return
     root.hiding = true
     root.commitKindEditIfNeeded()
+    root.cancelBoardEdits()
     root.shortcutsOpen = false
+    root.previewOpen = false
+    root.clearPinPicker()
     root.searchOpen = false
     root.filterText = ""
     slideAnim.stop()
@@ -239,8 +301,10 @@ Item {
       return
     var index = root.pendingTouchIndex
     root.pendingTouchIndex = -1
+    var scope = (index >= 0 && index < root.history.length && root.history[index] && root.history[index].board)
+        ? "boards" : "clipboard"
     root.history = History.touchEntryAt(root.history, index, Date.now() / 1000)
-    root.saveHistory()
+    root.saveHistory(scope)
   }
 
   function runPendingPaste() {
@@ -253,25 +317,45 @@ Item {
     pasteAfterHideTimer.restart()
   }
 
-  function unlinkImagePaths(paths) {
-    var safe = History.managedImagePathsOnly(paths, root.imageDir)
-    if (!safe || safe.length === 0)
-      return
-    Quickshell.execDetached(["rm", "-f"].concat(safe))
+  function writePickerGuardSync(imagePath) {
+    var p = String(imagePath || "").trim()
+    if (p)
+      Util.execArgv(["bash", "-c", "mkdir -p \"$(dirname \"$2\")\" && umask 077 && printf '%s\\n' \"$1\" > \"$2\"", "--", p, root.pickerGuardPath])
+    else
+      Util.execArgv(["rm", "-f", root.pickerGuardPath])
   }
 
-  function persistHistoryDb(text) {
-    historyStageFile.setText(text)
-    root.historySaveQueued = true
+  function persistHistoryDb(text, scope) {
+    if (scope === "boards") {
+      boardsStageFile.setText(text)
+      root.boardsSaveQueued = true
+    } else {
+      clipboardStageFile.setText(text)
+      root.clipboardSaveQueued = true
+    }
     historySaveTimer.restart()
   }
 
-  function flushHistoryDb() {
-    if (!root.historySaveQueued)
+  function flushHistoryDb(pruneAfterPath) {
+    var flushClip = root.clipboardSaveQueued
+    var flushBoards = root.boardsSaveQueued
+    var prunePath = String(pruneAfterPath || "").trim()
+    if (!flushClip && !flushBoards && !prunePath)
       return
-    root.historySaveQueued = false
-    Quickshell.execDetached(["chmod", "600", root.historyStagePath])
-    Quickshell.execDetached([root.historyScript, "save", root.historyDbPath, root.historyStagePath])
+    root.clipboardSaveQueued = false
+    root.boardsSaveQueued = false
+    var parts = []
+    if (flushClip)
+      parts.push("chmod 600 \"$2\" 2>/dev/null || true; \"$1\" save-clipboard \"$4\" \"$2\"")
+    if (flushBoards)
+      parts.push("chmod 600 \"$3\" 2>/dev/null || true; \"$1\" save-boards \"$4\" \"$3\"")
+    if (prunePath)
+      parts.push("rm -f \"$5\"; \"$1\" prune-image \"$4\" \"$6\"")
+    Quickshell.execDetached([
+      "bash", "-c", parts.join("; "), "--",
+      root.historyScript, root.clipboardStagePath, root.boardsStagePath,
+      root.historyDbPath, root.pickerGuardPath, prunePath
+    ])
   }
 
   function toggle() {
@@ -283,6 +367,7 @@ Item {
 
   function loadHistory(raw) {
     root.history = History.parseHistory(raw)
+    root.syncPinboardsFromHistory()
     if (root.opened)
       root.rebuildDisplay()
   }
@@ -298,19 +383,347 @@ Item {
     historyListProc.running = true
   }
 
-  function saveHistory() {
+  function saveHistory(scope) {
     var now = Date.now() / 1000
-    var before = root.history
     var pruned = History.pruneOmapasteImageRefClips(History.visibleHistory(root.history, now))
-    var capped = pruned.slice(0, root.config.max_items)
-    root.unlinkImagePaths(History.imagePathsRemoved(before, capped))
+    var capped = History.capHistory(pruned, root.config.max_items)
     root.history = capped
-    root.persistHistoryDb(JSON.stringify(capped, null, 2) + "\n")
+    root.persistHistoryDb(JSON.stringify(capped, null, 2) + "\n", scope || "clipboard")
+  }
+
+  function commitHistory(nextHistory, scope) {
+    root.history = nextHistory
+    root.saveHistory(scope || "clipboard")
+  }
+
+  function clearPinPicker() {
+    var path = root.pinPickerDeferredImagePath
+    if (!path && root.pinPickerEntry && root.pinPickerEntry.type === "image")
+      path = String(root.pinPickerEntry.path || "")
+    root.pinPickerOpen = false
+    root.pinPickerEntry = null
+    root.pinPickerDeferredImagePath = ""
+    if (path) {
+      // Flush any queued board/clipboard save before removing guard and pruning in SQLite.
+      root.flushHistoryDb(path)
+    } else {
+      root.writePickerGuardSync("")
+    }
+  }
+
+  function closePinPicker() {
+    root.clearPinPicker()
+    if (root.searchOpen) {
+      Qt.callLater(function () { searchField.forceActiveFocus() })
+    } else {
+      root.restoreBarKeyFocus()
+    }
+  }
+
+  function persistPinboards() {
+    pinboardsFile.setText(JSON.stringify(root.pinboards, null, 2) + "\n")
+  }
+
+  function syncPinboardsFromHistory() {
+    var merged = History.normalizePinboards(root.pinboards, root.history)
+    if (JSON.stringify(merged) !== JSON.stringify(root.pinboards))
+      root.pinboards = merged
+    if (root.activeBoard !== "" && root.pinboards.indexOf(root.activeBoard) < 0)
+      root.activeBoard = ""
+    if (root.pinboards.length > 0 && root.pinboards.indexOf(root.lastPinTarget) < 0)
+      root.lastPinTarget = root.pinboards[0]
+  }
+
+  function switchBoard(boardName) {
+    root.commitKindEditIfNeeded()
+    root.cancelBoardEdits()
+    root.clearPinPicker()
+    var target = History.normalizeBoardName(boardName)
+    if (target !== "" && root.pinboards.indexOf(target) < 0)
+      target = ""
+    root.activeBoard = target
+    if (target !== "")
+      root.lastPinTarget = target
+    root.selectedIndex = 0
+    root.rebuildDisplay()
+    if (root.searchOpen) {
+      Qt.callLater(function () { searchField.forceActiveFocus() })
+    } else {
+      root.restoreBarKeyFocus()
+    }
+  }
+
+  function cycleBoard(delta) {
+    var all = [""].concat(root.pinboards)
+    if (all.length <= 1)
+      return
+    var cur = all.indexOf(root.activeBoard)
+    if (cur < 0)
+      cur = 0
+    var next = (cur + delta + all.length) % all.length
+    root.switchBoard(all[next])
+  }
+
+  function cancelBoardEdits() {
+    root.creatingBoard = false
+    root.newBoardText = ""
+    root.renamingBoard = ""
+    root.renameBoardText = ""
+  }
+
+  function beginCreateBoard() {
+    root.commitKindEditIfNeeded()
+    var hadSearch = root.searchOpen || root.filterText.length > 0
+    root.searchOpen = false
+    root.filterText = ""
+    root.shortcutsOpen = false
+    root.clearPinPicker()
+    root.previewOpen = false
+    root.renamingBoard = ""
+    root.renameBoardText = ""
+    root.creatingBoard = true
+    root.newBoardText = ""
+    if (hadSearch)
+      root.rebuildDisplay()
+    Qt.callLater(function () {
+      boardTabsRow.forceLayout()
+      boardTabsFlick.contentX = Math.max(0, boardTabsFlick.contentWidth - boardTabsFlick.width)
+      newBoardField.forceActiveFocus()
+    })
+  }
+
+  function commitCreateBoard() {
+    if (!root.creatingBoard)
+      return
+    var name = History.normalizeBoardName(root.newBoardText)
+    root.creatingBoard = false
+    root.newBoardText = ""
+    if (!name) {
+      root.restoreBarKeyFocus()
+      return
+    }
+    if (root.pinboards.indexOf(name) < 0) {
+      root.pinboards = root.pinboards.concat([name])
+      root.persistPinboards()
+    }
+    root.switchBoard(name)
+  }
+
+  function cancelCreateBoard() {
+    root.creatingBoard = false
+    root.newBoardText = ""
+    root.restoreBarKeyFocus()
+  }
+
+  function beginRenameBoard(name) {
+    var target = History.normalizeBoardName(name)
+    if (!target)
+      return
+    root.commitKindEditIfNeeded()
+    root.creatingBoard = false
+    root.newBoardText = ""
+    root.clearPinPicker()
+    root.shortcutsOpen = false
+    root.previewOpen = false
+    root.renamingBoard = target
+    root.renameBoardText = target
+  }
+
+  function commitRenameBoard() {
+    if (!root.renamingBoard)
+      return
+    var oldName = root.renamingBoard
+    var nextName = History.normalizeBoardName(root.renameBoardText)
+    root.renamingBoard = ""
+    root.renameBoardText = ""
+    if (!nextName || nextName === oldName) {
+      root.restoreBarKeyFocus()
+      return
+    }
+    var updated = []
+    for (var i = 0; i < root.pinboards.length; i++) {
+      var b = root.pinboards[i] === oldName ? nextName : root.pinboards[i]
+      if (updated.indexOf(b) < 0)
+        updated.push(b)
+    }
+    root.pinboards = updated
+    root.persistPinboards()
+    root.history = History.renameBoardInHistory(root.history, oldName, nextName)
+    root.saveHistory("boards")
+    if (root.activeBoard === oldName)
+      root.activeBoard = nextName
+    if (root.lastPinTarget === oldName)
+      root.lastPinTarget = nextName
+    root.rebuildDisplay()
+    root.restoreBarKeyFocus()
+  }
+
+  function cancelRenameBoard() {
+    root.renamingBoard = ""
+    root.renameBoardText = ""
+    root.restoreBarKeyFocus()
+  }
+
+  function deleteBoard(name) {
+    var target = History.normalizeBoardName(name)
+    if (!target)
+      return
+    root.cancelBoardEdits()
+    root.clearPinPicker()
+    root.commitHistory(History.removeBoardFromHistory(root.history, target), "boards")
+    var nextBoards = []
+    for (var i = 0; i < root.pinboards.length; i++) {
+      if (root.pinboards[i] !== target)
+        nextBoards.push(root.pinboards[i])
+    }
+    root.pinboards = nextBoards
+    root.persistPinboards()
+    if (root.activeBoard === target)
+      root.activeBoard = ""
+    if (root.lastPinTarget === target)
+      root.lastPinTarget = nextBoards.length > 0 ? nextBoards[0] : History.DEFAULT_PINBOARD
+    root.selectedIndex = 0
+    root.rebuildDisplay()
+    root.restoreBarKeyFocus()
+  }
+
+  function pinTargetBoard() {
+    if (root.lastPinTarget && root.pinboards.indexOf(root.lastPinTarget) >= 0)
+      return root.lastPinTarget
+    if (root.pinboards.length > 0)
+      return root.pinboards[0]
+    root.pinboards = [History.DEFAULT_PINBOARD]
+    root.persistPinboards()
+    return History.DEFAULT_PINBOARD
+  }
+
+  function togglePinWithImageGuard(row, target) {
+    var imgPath = (row && row.entryType === "image" && row.path) ? String(row.path) : ""
+    if (imgPath && !root.pinPickerOpen)
+      root.writePickerGuardSync(imgPath)
+    root.commitHistory(History.togglePinEntry(root.history, row.historyIndex, target, Date.now() / 1000), "boards")
+    if (imgPath && !root.pinPickerOpen)
+      root.flushHistoryDb(imgPath)
+  }
+
+  function togglePinForDisplayIndex(displayIdx, forcePicker) {
+    if (displayIdx < 0 || displayIdx >= displayModel.count)
+      return
+    var row = displayModel.get(displayIdx)
+    if (!row)
+      return
+    root.selectedIndex = displayIdx
+    if (root.activeBoard !== "" && !forcePicker) {
+      root.togglePinWithImageGuard(row, root.activeBoard)
+      root.rebuildDisplay()
+      if (root.searchOpen)
+        Qt.callLater(function () { searchField.forceActiveFocus() })
+      else
+        root.restoreBarKeyFocus()
+      return
+    }
+    if (forcePicker || (root.activeBoard === "" && root.pinboards.length > 1)) {
+      var srcEntry = (row.historyIndex >= 0 && row.historyIndex < root.history.length)
+          ? History.normalizeEntry(root.history[row.historyIndex]) : null
+      if (!srcEntry)
+        return
+      root.shortcutsOpen = false
+      root.clearPinPicker()
+      root.pinPickerEntry = srcEntry
+      if (srcEntry.type === "image" && srcEntry.path) {
+        root.pinPickerDeferredImagePath = String(srcEntry.path)
+        root.writePickerGuardSync(String(srcEntry.path))
+      }
+      var item = cardList.itemAtIndex(displayIdx)
+      if (item) {
+        var mapped = item.mapToItem(bar, item.width - 220, 0)
+        root.pinPickerX = Math.max(bar.contentLeftInset, Math.min(bar.width - bar.contentRightInset - 220, mapped.x))
+      } else {
+        root.pinPickerX = bar.contentLeftInset
+      }
+      root.pinPickerOpen = true
+      if (root.searchOpen)
+        Qt.callLater(function () { searchField.forceActiveFocus() })
+      else
+        root.restoreBarKeyFocus()
+      return
+    }
+    var target = root.pinTargetBoard()
+    root.togglePinWithImageGuard(row, target)
+    root.lastPinTarget = target
+    root.rebuildDisplay()
+    if (root.searchOpen)
+      Qt.callLater(function () { searchField.forceActiveFocus() })
+    else
+      root.restoreBarKeyFocus()
+  }
+
+  function quickPinSelected() {
+    if (displayModel.count === 0)
+      return
+    var row = root.currentRow()
+    if (!row)
+      return
+    var target = root.activeBoard !== "" ? root.activeBoard : root.pinTargetBoard()
+    root.togglePinWithImageGuard(row, target)
+    if (root.activeBoard === "")
+      root.lastPinTarget = target
+    root.rebuildDisplay()
+  }
+
+  function togglePinPickerBoard(boardName) {
+    var entry = root.pinPickerEntry
+    if (!entry) {
+      root.closePinPicker()
+      return
+    }
+    var target = History.normalizeBoardName(boardName)
+    if (!target)
+      return
+    var preservePath = entry.type === "image" ? String(entry.path || "") : ""
+    if (History.isPinnedTo(root.history, entry, target)) {
+      if (preservePath)
+        root.pinPickerDeferredImagePath = preservePath
+      root.commitHistory(History.unpinEntryFromBoard(root.history, entry, target), "boards")
+    } else {
+      root.commitHistory(History.pinEntryObjectToBoard(root.history, entry, target, Date.now() / 1000), "boards")
+    }
+    root.lastPinTarget = target
+    root.rebuildDisplay()
+  }
+
+  function isPinPickerEntryInBoard(boardName) {
+    var _rev = root.displayRevision
+    if (!root.pinPickerEntry)
+      return false
+    return History.isPinnedTo(root.history, root.pinPickerEntry, boardName)
+  }
+
+  function togglePreview() {
+    if (displayModel.count === 0) {
+      root.previewOpen = false
+      return
+    }
+    root.commitKindEditIfNeeded()
+    root.shortcutsOpen = false
+    root.clearPinPicker()
+    root.previewOpen = !root.previewOpen
+    if (root.previewOpen && previewTextFlick)
+      previewTextFlick.contentY = 0
+    root.restoreBarKeyFocus()
+  }
+
+  function scrollPreviewBy(deltaY) {
+    if (!root.previewOpen || !previewTextFlick || !previewTextFlick.visible)
+      return
+    var maxY = Math.max(0, previewTextFlick.contentHeight - previewTextFlick.height)
+    previewTextFlick.contentY = Math.max(0, Math.min(maxY, previewTextFlick.contentY + deltaY))
   }
 
   function rebuildDisplay() {
     var query = root.searchOpen ? root.filterText : ""
-    var rows = History.displayRows(root.history, query, 40, Date.now() / 1000)
+    var rowLimit = root.activeBoard !== "" ? Math.max(40, root.history.length) : 40
+    var rows = History.displayRows(root.history, query, rowLimit, Date.now() / 1000, root.activeBoard)
     displayModel.clear()
     for (var i = 0; i < rows.length; i++) {
       var row = rows[i]
@@ -325,13 +738,18 @@ Item {
         keepLabel: row.keepLabel,
         charLabel: row.charLabel,
         age: History.ageLabel(row.ts, Date.now() / 1000),
+        board: row.board,
+        pinned: row.pinned,
         historyIndex: row.historyIndex
       })
     }
-    if (displayModel.count === 0)
+    if (displayModel.count === 0) {
       root.selectedIndex = 0
-    else if (root.selectedIndex >= displayModel.count)
+      root.previewOpen = false
+    } else if (root.selectedIndex >= displayModel.count) {
       root.selectedIndex = displayModel.count - 1
+    }
+    root.displayRevision++
     Qt.callLater(function () {
       if (displayModel.count > 0)
         cardList.positionViewAtIndex(root.selectedIndex, ListView.Contain)
@@ -353,6 +771,8 @@ Item {
     if (next < 0 || next >= displayModel.count)
       return
     root.selectedIndex = next
+    if (root.previewOpen && previewTextFlick)
+      previewTextFlick.contentY = 0
     cardList.positionViewAtIndex(root.selectedIndex, ListView.Contain)
     root.copySelected(false)
   }
@@ -362,6 +782,8 @@ Item {
       return
     root.commitKindEditIfNeeded()
     root.selectedIndex = Math.max(0, Math.min(index, displayModel.count - 1))
+    if (root.previewOpen && previewTextFlick)
+      previewTextFlick.contentY = 0
     cardList.positionViewAtIndex(root.selectedIndex, ListView.Contain)
     root.copySelected(false)
   }
@@ -399,6 +821,8 @@ Item {
   }
 
   function cardDragAllowed() {
+    if (root.creatingBoard || root.renamingBoard !== "")
+      return false
     return History.cardDragPrepareAllowed(root.kindEditing, root.blockCardDrag, root.dragPanelHidden)
   }
 
@@ -408,6 +832,8 @@ Item {
 
   function hideNowForDrag() {
     root.shortcutsOpen = false
+    root.previewOpen = false
+    root.clearPinPicker()
     root.searchOpen = false
     root.filterText = ""
     slideAnim.stop()
@@ -511,11 +937,9 @@ Item {
     var row = root.currentRow()
     if (!row)
       return
-    var before = root.history
     var keepIndex = root.selectedIndex
-    root.history = History.removeEntryAt(root.history, row.historyIndex)
-    root.unlinkImagePaths(History.imagePathsRemoved(before, root.history))
-    root.saveHistory()
+    var scope = row.board ? "boards" : "clipboard"
+    root.commitHistory(History.removeEntryAt(root.history, row.historyIndex), scope)
     root.rebuildDisplay()
     if (displayModel.count === 0)
       root.selectedIndex = 0
@@ -529,8 +953,9 @@ Item {
     var row = root.currentRow()
     if (!row)
       return
+    var scope = row.board ? "boards" : "clipboard"
     root.history = History.cycleKeepAt(root.history, row.historyIndex, Date.now() / 1000)
-    root.saveHistory()
+    root.saveHistory(scope)
     root.rebuildDisplay()
   }
 
@@ -545,8 +970,9 @@ Item {
       root.restoreBarKeyFocus()
       return
     }
+    var scope = row.board ? "boards" : "clipboard"
     root.history = History.renameKindAt(root.history, row.historyIndex, text)
-    root.saveHistory()
+    root.saveHistory(scope)
     root.rebuildDisplay()
     root.restoreBarKeyFocus()
   }
@@ -597,8 +1023,33 @@ Item {
   }
 
   FileView {
-    id: historyStageFile
-    path: root.historyStagePath
+    id: pinboardsFile
+    path: root.pinboardsPath
+    watchChanges: true
+    atomicWrites: true
+    printErrors: false
+    onLoaded: {
+      root.pinboards = History.parsePinboards(text(), root.history)
+      root.syncPinboardsFromHistory()
+    }
+    onLoadFailed: {
+      root.pinboards = History.normalizePinboards([History.DEFAULT_PINBOARD], root.history)
+      root.syncPinboardsFromHistory()
+    }
+    onFileChanged: reload()
+  }
+
+  FileView {
+    id: clipboardStageFile
+    path: root.clipboardStagePath
+    watchChanges: false
+    atomicWrites: true
+    printErrors: false
+  }
+
+  FileView {
+    id: boardsStageFile
+    path: root.boardsStagePath
     watchChanges: false
     atomicWrites: true
     printErrors: false
@@ -733,10 +1184,24 @@ Item {
         }
         return
       }
+      if (root.creatingBoard || root.renamingBoard !== "") {
+        if (event.key === Qt.Key_Escape) {
+          root.cancelBoardEdits()
+          root.restoreBarKeyFocus()
+          event.accepted = true
+        }
+        return
+      }
       if (event.key === Qt.Key_Escape) {
         if (root.searchOpen)
           return
-        if (root.shortcutsOpen) {
+        if (root.previewOpen) {
+          root.previewOpen = false
+          event.accepted = true
+        } else if (root.pinPickerOpen) {
+          root.closePinPicker()
+          event.accepted = true
+        } else if (root.shortcutsOpen) {
           root.shortcutsOpen = false
           event.accepted = true
         } else if (root.opened) {
@@ -749,27 +1214,276 @@ Item {
       if (event.key === Qt.Key_Delete) {
         root.removeSelected()
         event.accepted = true
-        return
-      }
-      if (event.key === Qt.Key_Backspace && (!root.searchOpen || root.filterText.length === 0)) {
-        root.removeSelected()
-        event.accepted = true
       }
     }
 
     Rectangle {
       anchors.fill: parent
       color: root.scrim
-      opacity: (1.0 - root.slide) * 0.5
+      opacity: (1.0 - root.slide) * root.scrimMaxOpacity
       MouseArea {
         anchors.fill: parent
         onClicked: {
           if (root.kindEditing)
             root.commitKindEdit()
+          else if (root.creatingBoard)
+            root.commitCreateBoard()
+          else if (root.renamingBoard !== "")
+            root.commitRenameBoard()
+          else if (root.previewOpen)
+            root.previewOpen = false
+          else if (root.pinPickerOpen)
+            root.closePinPicker()
           else if (root.shortcutsOpen)
             root.shortcutsOpen = false
           else
             root.dismiss()
+        }
+      }
+    }
+
+    // Paste-style Quick Look preview centered above the bottom bar (Space to toggle).
+    BorderSurface {
+      id: quickLookCard
+      readonly property var row: root.activePreviewRow
+      readonly property bool shown: root.previewOpen && row !== null && root.slide < 0.5
+      readonly property bool isImage: row !== null && row.entryType === "image"
+      readonly property int maxW: Math.max(320, Math.min(1120, panel.width - root.sideMargin * 2))
+      readonly property int maxH: Math.max(120, panel.height - root.barHeight - root.visibleMargin - 28)
+      readonly property int minH: Math.min(isImage ? 260 : 200, maxH)
+      readonly property int targetW: isImage
+          ? Math.min(maxW, Math.max(Math.min(460, maxW), (previewFullImage.status === Image.Ready && previewFullImage.implicitWidth > 0)
+              ? previewFullImage.implicitWidth + 32 : 760))
+          : Math.min(820, maxW)
+      readonly property int targetH: isImage
+          ? Math.min(maxH, Math.max(minH, (previewFullImage.status === Image.Ready && previewFullImage.implicitHeight > 0)
+              ? previewFullImage.implicitHeight + 92 : Math.min(620, maxH)))
+          : Math.min(maxH, Math.max(minH, previewFullText.implicitHeight + 116))
+
+      visible: opacity > 0.01 && row !== null
+      anchors.horizontalCenter: parent.horizontalCenter
+      anchors.bottom: barClipper.top
+      anchors.bottomMargin: 14
+      width: targetW
+      height: targetH
+      color: root.popupBackground
+      borderSpec: root.borderSpec
+      radius: root.cornerRadius
+      padding: 14
+      z: 20
+
+      opacity: shown ? 1.0 : 0.0
+      scale: shown ? 1.0 : 0.97
+      Behavior on opacity { NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic } }
+      Behavior on scale {
+        NumberAnimation {
+          duration: Style.duration(140)
+          easing.type: Easing.Bezier
+          easing.bezierCurve: Style.easeOut
+        }
+      }
+
+      MouseArea {
+        anchors.fill: parent
+        onClicked: {}
+      }
+
+      Column {
+        anchors.fill: parent
+        anchors.topMargin: quickLookCard.contentTopInset
+        anchors.rightMargin: quickLookCard.contentRightInset
+        anchors.bottomMargin: quickLookCard.contentBottomInset
+        anchors.leftMargin: quickLookCard.contentLeftInset
+        spacing: 10
+
+        Item {
+          width: parent.width
+          height: 26
+
+          Row {
+            id: quickLookHeaderInfo
+            anchors.left: parent.left
+            anchors.right: quickLookActions.left
+            anchors.rightMargin: 10
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 8
+            clip: true
+
+            Text {
+              text: quickLookCard.row ? quickLookCard.row.kind : ""
+              textFormat: Text.PlainText
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.title
+              font.weight: Font.Bold
+              elide: Text.ElideRight
+              width: Math.min(implicitWidth, Math.max(0, quickLookHeaderInfo.width - quickLookMeta.implicitWidth - quickLookHeaderInfo.spacing))
+              anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Text {
+              id: quickLookMeta
+              text: {
+                if (!quickLookCard.row)
+                  return ""
+                var parts = []
+                if (quickLookCard.row.age)
+                  parts.push(quickLookCard.row.age)
+                if (quickLookCard.isImage) {
+                  if (previewFullImage.status === Image.Ready && previewFullImage.implicitWidth > 0)
+                    parts.push(previewFullImage.implicitWidth + "×" + previewFullImage.implicitHeight)
+                } else if (quickLookCard.row.charLabel) {
+                  parts.push(quickLookCard.row.charLabel)
+                }
+                return parts.join("  ·  ")
+              }
+              textFormat: Text.PlainText
+              color: root.metaColor
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              anchors.verticalCenter: parent.verticalCenter
+            }
+          }
+
+          Row {
+            id: quickLookActions
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 4
+
+            Rectangle {
+              width: 26
+              height: 26
+              radius: root.controlRadius
+              color: qlPinMa.containsMouse ? Style.hoverFillFor(root.foreground, root.accent) : "transparent"
+              Behavior on color { ColorAnimation { duration: Style.duration(60) } }
+              OpticalGlyph {
+                anchors.centerIn: parent
+                width: 16
+                height: 16
+                text: "󰐃"
+                fontFamily: root.fontFamily
+                fontSize: Style.font.icon
+                color: (quickLookCard.row && quickLookCard.row.pinned)
+                    ? root.accent
+                    : Util.alpha(root.foreground, qlPinMa.containsMouse ? 0.90 : 0.42)
+              }
+              MouseArea {
+                id: qlPinMa
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.quickPinSelected()
+              }
+            }
+
+            Rectangle {
+              width: 26
+              height: 26
+              radius: root.controlRadius
+              color: qlCloseMa.containsMouse ? Style.hoverFillFor(root.foreground, root.accent) : "transparent"
+              Behavior on color { ColorAnimation { duration: Style.duration(60) } }
+              OpticalGlyph {
+                anchors.centerIn: parent
+                width: 16
+                height: 16
+                text: "󰅖"
+                fontFamily: root.fontFamily
+                fontSize: Style.font.icon
+                color: Util.alpha(root.foreground, qlCloseMa.containsMouse ? 1 : 0.75)
+              }
+              MouseArea {
+                id: qlCloseMa
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: {
+                  root.previewOpen = false
+                  root.restoreBarKeyFocus()
+                }
+              }
+            }
+          }
+        }
+
+        Rectangle {
+          width: parent.width
+          height: 1
+          color: Util.alpha(root.foreground, 0.12)
+        }
+
+        Item {
+          width: parent.width
+          height: Math.max(80, parent.height - 26 - 1 - 18 - 30)
+          clip: true
+
+          Rectangle {
+            anchors.fill: parent
+            visible: quickLookCard.isImage
+            color: Util.alpha(root.foreground, 0.03)
+            radius: root.cardRadius
+
+            Image {
+              id: previewFullImage
+              anchors.fill: parent
+              anchors.margins: 8
+              visible: quickLookCard.isImage && status === Image.Ready
+              source: quickLookCard.isImage ? Util.fileUrl(quickLookCard.row.path) : ""
+              fillMode: Image.PreserveAspectFit
+              asynchronous: true
+              smooth: true
+              cache: false
+            }
+
+            Text {
+              anchors.centerIn: parent
+              visible: quickLookCard.isImage && previewFullImage.status !== Image.Ready
+              text: "Loading image..."
+              color: root.metaColor
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.body
+            }
+          }
+
+          Flickable {
+            id: previewTextFlick
+            anchors.fill: parent
+            visible: !quickLookCard.isImage
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            contentWidth: width
+            contentHeight: previewFullText.implicitHeight
+
+            WheelHandler {
+              acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+              target: null
+              onWheel: function (event) { Util.wheelScroll(previewTextFlick, event, Style.font.body * 5) }
+            }
+
+            Text {
+              id: previewFullText
+              width: previewTextFlick.width
+              text: (quickLookCard.row && !quickLookCard.isImage) ? quickLookCard.row.fullText : ""
+              textFormat: Text.PlainText
+              color: root.foreground
+              font.family: root.monoFamily
+              font.pixelSize: Style.font.subtitle
+              wrapMode: Text.Wrap
+              lineHeight: 1.32
+            }
+          }
+        }
+
+        Text {
+          width: parent.width
+          height: 18
+          text: "← → navigate   ·   Enter paste   ·   Ctrl+P pin   ·   Space / Esc close"
+          textFormat: Text.PlainText
+          color: root.metaColor
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          verticalAlignment: Text.AlignVCenter
+          elide: Text.ElideRight
         }
       }
     }
@@ -787,23 +1501,26 @@ Item {
       clip: true
       z: 1
 
-      Rectangle {
+      BorderSurface {
         id: bar
         anchors.left: parent.left
         anchors.right: parent.right
         height: root.barHeight
         y: root.slide * root.slidePx
         color: root.background
-        border.color: root.border
-        border.width: 1
-        radius: 0
+        borderSpec: root.borderSpec
+        radius: root.cornerRadius
+        topPadding: 12
+        bottomPadding: 12
+        leftPadding: 16
+        rightPadding: 16
 
       Column {
         anchors.fill: parent
-        anchors.leftMargin: 16
-        anchors.rightMargin: 16
-        anchors.topMargin: 12
-        anchors.bottomMargin: 12
+        anchors.topMargin: bar.contentTopInset
+        anchors.rightMargin: bar.contentRightInset
+        anchors.bottomMargin: bar.contentBottomInset
+        anchors.leftMargin: bar.contentLeftInset
         spacing: 8
 
         Row {
@@ -816,38 +1533,278 @@ Item {
             width: Math.max(0, headerRow.width - trailingIcons.width - headerRow.spacing)
             height: 28
 
-            Row {
+            Flickable {
+              id: boardTabsFlick
               visible: !root.searchOpen
               width: parent.width
               height: 28
-              spacing: 8
+              clip: true
+              interactive: contentWidth > width
+              contentWidth: boardTabsRow.implicitWidth
+              contentHeight: 28
+              boundsBehavior: Flickable.StopAtBounds
 
-              Text {
-                text: "History"
-                color: root.foreground
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.subtitle
-                font.weight: Font.Bold
-                anchors.verticalCenter: parent.verticalCenter
-              }
+              Row {
+                id: boardTabsRow
+                height: 28
+                spacing: 4
 
-              Text {
-                text: root.clipCountLabel()
-                color: root.metaColor
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.bodySmall
-                anchors.verticalCenter: parent.verticalCenter
+                // Main Clipboard History tab
+                Rectangle {
+                  id: clipboardTab
+                  readonly property bool active: root.activeBoard === ""
+                  height: 28
+                  width: clipboardTabRow.implicitWidth + 18
+                  radius: root.controlRadius
+                  color: active
+                      ? root.selectedBackground
+                      : (clipboardTabMa.containsMouse ? Style.hoverFillFor(root.foreground, root.accent) : "transparent")
+                  Behavior on color { ColorAnimation { duration: Style.duration(60) } }
+
+                  Row {
+                    id: clipboardTabRow
+                    anchors.centerIn: parent
+                    spacing: 6
+
+                    Text {
+                      text: "Clipboard"
+                      textFormat: Text.PlainText
+                      color: clipboardTab.active ? root.selectedText : root.foreground
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.subtitle
+                      font.weight: clipboardTab.active ? Font.Bold : Font.Medium
+                      anchors.verticalCenter: parent.verticalCenter
+                    }
+
+                    Text {
+                      text: String(root.boardClipCount(""))
+                      textFormat: Text.PlainText
+                      color: clipboardTab.active ? Util.alpha(root.selectedText, 0.80) : root.metaColor
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.bodySmall
+                      anchors.verticalCenter: parent.verticalCenter
+                    }
+                  }
+
+                  MouseArea {
+                    id: clipboardTabMa
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.switchBoard("")
+                  }
+                }
+
+                // Custom Pinboards (Pinned, Work, Snippets, ...)
+                Repeater {
+                  model: root.pinboards
+                  delegate: Rectangle {
+                    id: boardTab
+                    required property string modelData
+                    readonly property bool active: root.activeBoard === modelData
+                    readonly property bool renaming: root.renamingBoard === modelData
+                    readonly property bool showDelete: active && !renaming && (boardTabHover.hovered || deleteBoardMa.containsMouse)
+                    height: 28
+                    width: renaming ? 132 : (boardTabRow.implicitWidth + (showDelete ? 30 : 18))
+                    radius: root.controlRadius
+                    color: active
+                        ? root.selectedBackground
+                        : (boardTabHover.hovered ? Style.hoverFillFor(root.foreground, root.accent) : "transparent")
+                    Behavior on color { ColorAnimation { duration: Style.duration(60) } }
+
+                    HoverHandler { id: boardTabHover }
+
+                    MouseArea {
+                      id: boardTabMa
+                      anchors.fill: parent
+                      visible: !boardTab.renaming
+                      cursorShape: Qt.PointingHandCursor
+                      z: 0
+                      onClicked: root.switchBoard(boardTab.modelData)
+                      onDoubleClicked: root.beginRenameBoard(boardTab.modelData)
+                    }
+
+                    Row {
+                      id: boardTabRow
+                      visible: !boardTab.renaming
+                      anchors.verticalCenter: parent.verticalCenter
+                      anchors.left: parent.left
+                      anchors.leftMargin: 9
+                      spacing: 5
+                      z: 1
+
+                      OpticalGlyph {
+                        width: 12
+                        height: 12
+                        text: "󰐃"
+                        fontFamily: root.fontFamily
+                        fontSize: Style.font.iconSmall
+                        color: boardTab.active ? root.accent : root.metaColor
+                        anchors.verticalCenter: parent.verticalCenter
+                      }
+
+                      Text {
+                        text: boardTab.modelData
+                        textFormat: Text.PlainText
+                        color: boardTab.active ? root.selectedText : root.foreground
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.subtitle
+                        font.weight: boardTab.active ? Font.Bold : Font.Medium
+                        anchors.verticalCenter: parent.verticalCenter
+                      }
+
+                      Text {
+                        text: String(root.boardClipCount(boardTab.modelData))
+                        textFormat: Text.PlainText
+                        color: boardTab.active ? Util.alpha(root.selectedText, 0.80) : root.metaColor
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.bodySmall
+                        anchors.verticalCenter: parent.verticalCenter
+                      }
+                    }
+
+                    // Sibling above boardTabMa so clicking delete is never intercepted by tab selection.
+                    Item {
+                      visible: boardTab.showDelete
+                      anchors.right: parent.right
+                      anchors.rightMargin: 6
+                      anchors.verticalCenter: parent.verticalCenter
+                      width: 16
+                      height: 16
+                      z: 2
+
+                      OpticalGlyph {
+                        anchors.centerIn: parent
+                        width: 12
+                        height: 12
+                        text: "󰅖"
+                        fontFamily: root.fontFamily
+                        fontSize: Style.font.caption
+                        color: deleteBoardMa.containsMouse ? Omarchy.Color.urgent : root.metaColor
+                      }
+
+                      MouseArea {
+                        id: deleteBoardMa
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.deleteBoard(boardTab.modelData)
+                      }
+                    }
+
+                    TextInput {
+                      visible: boardTab.renaming
+                      anchors.fill: parent
+                      anchors.leftMargin: 8
+                      anchors.rightMargin: 8
+                      text: root.renameBoardText
+                      color: root.foreground
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.body
+                      verticalAlignment: TextInput.AlignVCenter
+                      clip: true
+                      selectByMouse: true
+                      z: 3
+                      onTextChanged: root.renameBoardText = text
+                      onVisibleChanged: {
+                        if (visible)
+                          Qt.callLater(function () { forceActiveFocus(); selectAll() })
+                      }
+                      Keys.onPressed: function (event) {
+                        if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                          root.commitRenameBoard()
+                          event.accepted = true
+                        } else if (event.key === Qt.Key_Escape) {
+                          root.cancelRenameBoard()
+                          event.accepted = true
+                        }
+                      }
+                    }
+                  }
+                }
+
+                // Inline new-pinboard input or "+" button
+                BorderSurface {
+                  visible: root.creatingBoard
+                  width: 138
+                  height: 28
+                  radius: root.controlRadius
+                  color: Style.controlFill(true, false, root.foreground, root.accent)
+                  borderSpec: Border.controlSpec("focus", root.foreground, root.accent)
+
+                  Text {
+                    anchors.fill: parent
+                    anchors.leftMargin: 8
+                    anchors.rightMargin: 8
+                    visible: root.newBoardText.length === 0
+                    text: "New board..."
+                    color: root.metaColor
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.body
+                    verticalAlignment: Text.AlignVCenter
+                  }
+
+                  TextInput {
+                    id: newBoardField
+                    anchors.fill: parent
+                    anchors.leftMargin: 8
+                    anchors.rightMargin: 8
+                    text: root.newBoardText
+                    color: root.foreground
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.body
+                    verticalAlignment: TextInput.AlignVCenter
+                    clip: true
+                    selectByMouse: true
+                    onTextChanged: root.newBoardText = text
+                    Keys.onPressed: function (event) {
+                      if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                        root.commitCreateBoard()
+                        event.accepted = true
+                      } else if (event.key === Qt.Key_Escape) {
+                        root.cancelCreateBoard()
+                        event.accepted = true
+                      }
+                    }
+                  }
+                }
+
+                Rectangle {
+                  visible: !root.creatingBoard
+                  width: 28
+                  height: 28
+                  radius: root.controlRadius
+                  color: addBoardMa.containsMouse ? Style.hoverFillFor(root.foreground, root.accent) : "transparent"
+                  Behavior on color { ColorAnimation { duration: Style.duration(60) } }
+
+                  OpticalGlyph {
+                    anchors.centerIn: parent
+                    width: 16
+                    height: 16
+                    text: "󰐕"
+                    fontFamily: root.fontFamily
+                    fontSize: Style.font.icon
+                    color: Util.alpha(root.foreground, addBoardMa.containsMouse ? 1 : 0.72)
+                  }
+
+                  MouseArea {
+                    id: addBoardMa
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.beginCreateBoard()
+                  }
+                }
               }
             }
 
-            Rectangle {
+            BorderSurface {
               visible: root.searchOpen
               width: parent.width
               height: 28
-              color: Util.alpha(root.foreground, 0.04)
-              border.color: root.border
-              border.width: 1
-              radius: 0
+              color: Style.controlFill(searchField.activeFocus, false, root.foreground, root.accent)
+              borderSpec: Border.controlSpec(searchField.activeFocus ? "focus" : "normal", root.foreground, root.accent)
+              radius: root.controlRadius
 
               Row {
                 anchors.fill: parent
@@ -876,7 +1833,7 @@ Item {
                   Text {
                     anchors.fill: parent
                     visible: root.filterText.length === 0
-                    text: "Search clips"
+                    text: "Search " + (root.activeBoard || "Clipboard")
                     color: root.metaColor
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.body
@@ -902,7 +1859,10 @@ Item {
                     Keys.onPressed: function (event) {
                       var ctrl = !!(event.modifiers & Qt.ControlModifier)
                       if (event.key === Qt.Key_Escape) {
-                        root.closeSearch()
+                        if (root.pinPickerOpen)
+                          root.closePinPicker()
+                        else
+                          root.closeSearch()
                         event.accepted = true
                       } else if (event.key === Qt.Key_Left) {
                         root.select(-1)
@@ -922,6 +1882,18 @@ Item {
                       } else if (ctrl && event.key === Qt.Key_K) {
                         root.cycleKeep()
                         event.accepted = true
+                      } else if (ctrl && event.key === Qt.Key_P) {
+                        if (event.modifiers & Qt.ShiftModifier)
+                          root.togglePinForDisplayIndex(root.selectedIndex, true)
+                        else
+                          root.quickPinSelected()
+                        event.accepted = true
+                      } else if (event.key === Qt.Key_Tab) {
+                        root.cycleBoard(1)
+                        event.accepted = true
+                      } else if (event.key === Qt.Key_Backtab) {
+                        root.cycleBoard(-1)
+                        event.accepted = true
                       } else if (ctrl && event.key >= Qt.Key_1 && event.key <= Qt.Key_9) {
                         root.pasteIndex(event.key - Qt.Key_1)
                         event.accepted = true
@@ -929,8 +1901,7 @@ Item {
                         root.removeSelected()
                         event.accepted = true
                       } else if (event.key === Qt.Key_Backspace && root.filterText.length === 0) {
-                        // Empty query: Backspace/Delete-key removes the clip (matches bar mode).
-                        root.removeSelected()
+                        // Never delete clips on Backspace when clearing a search query.
                         event.accepted = true
                       }
                       // Backspace with text stays in the field to edit the query.
@@ -955,8 +1926,9 @@ Item {
                 id: searchOpenBtn
                 anchors.fill: parent
                 visible: !root.searchOpen
-                color: searchOpenMa.containsMouse ? Util.alpha(root.foreground, 0.08) : "transparent"
-                radius: 0
+                color: searchOpenMa.containsMouse ? Style.hoverFillFor(root.foreground, root.accent) : "transparent"
+                radius: root.controlRadius
+                Behavior on color { ColorAnimation { duration: Style.duration(60) } }
                 Item {
                   anchors.centerIn: parent
                   width: Style.font.iconLarge
@@ -983,8 +1955,9 @@ Item {
                 id: searchClearBtn
                 anchors.fill: parent
                 visible: root.searchOpen && root.filterText.length > 0
-                color: searchClearMa.containsMouse ? Util.alpha(root.foreground, 0.08) : "transparent"
-                radius: 0
+                color: searchClearMa.containsMouse ? Style.hoverFillFor(root.foreground, root.accent) : "transparent"
+                radius: root.controlRadius
+                Behavior on color { ColorAnimation { duration: Style.duration(60) } }
                 Item {
                   anchors.centerIn: parent
                   width: Style.font.iconLarge
@@ -1012,8 +1985,9 @@ Item {
               id: shortcutsBtn
               width: Style.bar.iconSlot
               height: Style.bar.iconSlot
-              color: shortcutsMa.containsMouse ? Util.alpha(root.foreground, 0.08) : "transparent"
-              radius: 0
+              color: shortcutsMa.containsMouse ? Style.hoverFillFor(root.foreground, root.accent) : "transparent"
+              radius: root.controlRadius
+              Behavior on color { ColorAnimation { duration: Style.duration(60) } }
               Item {
                 anchors.centerIn: parent
                 width: Style.bar.iconCanvas
@@ -1043,8 +2017,9 @@ Item {
               id: issuesBtn
               width: Style.bar.iconSlot
               height: Style.bar.iconSlot
-              color: issuesMa.containsMouse ? Util.alpha(root.foreground, 0.08) : "transparent"
-              radius: 0
+              color: issuesMa.containsMouse ? Style.hoverFillFor(root.foreground, root.accent) : "transparent"
+              radius: root.controlRadius
+              Behavior on color { ColorAnimation { duration: Style.duration(60) } }
               Item {
                 anchors.centerIn: parent
                 width: Style.bar.iconCanvas
@@ -1071,12 +2046,17 @@ Item {
 
         Item {
           width: parent.width
-          height: root.cardListHeight
+          height: Math.max(root.cardHeight, parent.height - headerRow.height - parent.spacing)
 
           Text {
             anchors.centerIn: parent
             visible: displayModel.count === 0
-            text: root.filterText.length ? "No matches" : "Copy something. It will show up here."
+            text: root.filterText.length
+                ? "No matches"
+                : (root.activeBoard !== ""
+                    ? ("No clips in " + root.activeBoard + ". Press Ctrl+P on a clip to pin it here.")
+                    : "Copy something. It will show up here.")
+            textFormat: Text.PlainText
             color: root.metaColor
             font.family: root.fontFamily
             font.pixelSize: Style.font.subtitle
@@ -1094,7 +2074,7 @@ Item {
             model: displayModel
             boundsBehavior: Flickable.StopAtBounds
 
-            delegate: Rectangle {
+            delegate: BorderSurface {
               id: card
               required property int index
               required property string entryType
@@ -1105,43 +2085,64 @@ Item {
               required property string keepLabel
               required property string charLabel
               required property string age
+              required property string board
+              required property bool pinned
 
               readonly property bool selected: index === root.selectedIndex
               readonly property bool editingKind: selected && root.kindEditing
-              readonly property color ink: card.selected ? Util.alpha(root.foreground, 0.92) : root.foreground
+              readonly property color titleInk: card.selected ? root.selectedText : root.foreground
+              readonly property color ink: card.selected ? root.foreground : Util.alpha(root.foreground, 0.92)
+              readonly property real contentInset: 2
+              readonly property real innerHeaderRadius: Math.max(0, root.cardRadius - Math.max(borderTop, borderLeft))
 
               width: root.cardWidth
               height: root.cardHeight
               color: card.selected ? root.selectedBackground : root.cardBackground
-              border.color: card.selected ? root.selectedBorder : root.cardBorder
-              border.width: card.selected ? 2 : 1
-              radius: 0
+              borderSpec: card.selected ? root.selectedCardBorderSpec : root.cardBorderSpec
+              radius: root.cardRadius
               clip: true
+
+              HoverHandler { id: cardHover }
+
+              // Header background sits inside the card's active border while text
+              // uses a constant contentInset so moving selection never shifts or re-wraps text.
+              Rectangle {
+                anchors.top: parent.top
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.topMargin: card.borderTop
+                anchors.leftMargin: card.borderLeft
+                anchors.rightMargin: card.borderRight
+                height: Math.max(0, root.cardHeaderHeight - card.borderTop)
+                color: card.selected ? root.selectedHeaderBackground : root.cardHeaderBackground
+                topLeftRadius: card.innerHeaderRadius
+                topRightRadius: card.innerHeaderRadius
+                bottomLeftRadius: 0
+                bottomRightRadius: 0
+                Rectangle {
+                  anchors.left: parent.left
+                  anchors.right: parent.right
+                  anchors.bottom: parent.bottom
+                  height: 1
+                  color: card.selected ? Util.alpha(root.selectedText, 0.20) : Util.alpha(root.foreground, 0.12)
+                }
+              }
 
               Column {
                 anchors.fill: parent
+                anchors.margins: card.contentInset
                 spacing: 0
 
-                Rectangle {
+                Item {
                   width: parent.width
-                  height: root.cardHeaderHeight
-                  color: card.selected ? root.selectedHeaderBackground : root.cardHeaderBackground
-                  border.color: Util.alpha(root.foreground, 0.12)
-                  border.width: 0
-                  Rectangle {
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.bottom: parent.bottom
-                    height: 1
-                    color: card.selected ? Util.alpha(root.foreground, 0.18) : Util.alpha(root.foreground, 0.12)
-                  }
+                  height: root.cardHeaderHeight - card.contentInset
 
                   Column {
                     anchors.fill: parent
                     anchors.leftMargin: 12
-                    anchors.rightMargin: 12
-                    anchors.topMargin: 8
-                    anchors.bottomMargin: 12
+                    anchors.rightMargin: 34
+                    anchors.topMargin: 6
+                    anchors.bottomMargin: 10
                     spacing: 2
 
                     Text {
@@ -1149,7 +2150,7 @@ Item {
                       width: parent.width
                       text: card.kind
                       textFormat: Text.PlainText
-                      color: card.ink
+                      color: card.titleInk
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.subtitle
                       font.weight: Font.DemiBold
@@ -1169,7 +2170,7 @@ Item {
                       visible: card.editingKind
                       width: parent.width
                       text: root.kindEditText
-                      color: card.ink
+                      color: card.titleInk
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.subtitle
                       font.weight: Font.DemiBold
@@ -1193,7 +2194,8 @@ Item {
                     Text {
                       width: parent.width
                       text: card.age
-                      color: card.selected ? Util.alpha(root.foreground, 0.92) : root.metaColor
+                      textFormat: Text.PlainText
+                      color: card.selected ? Util.alpha(root.foreground, 0.85) : root.metaColor
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.bodySmall
                       elide: Text.ElideRight
@@ -1203,7 +2205,7 @@ Item {
 
                 Item {
                   width: parent.width
-                  height: parent.height - root.cardHeaderHeight - root.cardFooterHeight
+                  height: parent.height - (root.cardHeaderHeight - card.contentInset) - (root.cardFooterHeight - card.contentInset)
 
                   Image {
                     id: previewImage
@@ -1251,7 +2253,7 @@ Item {
 
                 Rectangle {
                   width: parent.width
-                  height: root.cardFooterHeight
+                  height: root.cardFooterHeight - card.contentInset
                   color: "transparent"
 
                   Text {
@@ -1262,6 +2264,41 @@ Item {
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.bodySmall
                   }
+                }
+              }
+
+              // Card pin button sits above cardPointer so clicks toggle pin without triggering drag/paste.
+              Rectangle {
+                id: cardPinBtn
+                visible: !card.editingKind && (card.pinned || card.selected || cardHover.hovered)
+                anchors.top: parent.top
+                anchors.right: parent.right
+                anchors.topMargin: 8
+                anchors.rightMargin: 8
+                width: 22
+                height: 22
+                radius: root.controlRadius
+                color: cardPinMa.containsMouse ? Style.hoverFillFor(root.foreground, root.accent) : "transparent"
+                z: 20
+
+                OpticalGlyph {
+                  anchors.centerIn: parent
+                  width: 13
+                  height: 13
+                  text: "󰐃"
+                  fontFamily: root.fontFamily
+                  fontSize: Style.font.iconSmall
+                  color: card.pinned
+                      ? root.accent
+                      : Util.alpha(root.foreground, cardPinMa.containsMouse ? 0.90 : 0.36)
+                }
+
+                MouseArea {
+                  id: cardPinMa
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.togglePinForDisplayIndex(card.index, false)
                 }
               }
 
@@ -1334,19 +2371,179 @@ Item {
         }
       }
 
+      // Pinboard picker popover (when pinning with multiple pinboards or Ctrl+Shift+P).
+      BorderSurface {
+        id: pinPickerPopup
+        readonly property int maxBoardListHeight: Math.max(56, root.barHeight - bar.contentTopInset - bar.contentBottomInset - headerRow.height - 96)
+        visible: root.pinPickerOpen
+        anchors.top: parent.top
+        anchors.topMargin: bar.contentTopInset + headerRow.height + 8
+        x: Math.max(bar.contentLeftInset, Math.min(bar.width - bar.contentRightInset - width, root.pinPickerX))
+        width: 220
+        height: pinPickerCol.implicitHeight + contentTopInset + contentBottomInset
+        color: root.popupBackground
+        borderSpec: root.popupBorderSpec
+        radius: root.cardRadius
+        padding: 8
+        z: 35
+
+        MouseArea { anchors.fill: parent; onClicked: {} }
+
+        Column {
+          id: pinPickerCol
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.top: parent.top
+          anchors.topMargin: pinPickerPopup.contentTopInset
+          anchors.rightMargin: pinPickerPopup.contentRightInset
+          anchors.leftMargin: pinPickerPopup.contentLeftInset
+          spacing: 3
+
+          Text {
+            text: "Pin to board"
+            textFormat: Text.PlainText
+            color: root.metaColor
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            font.weight: Font.DemiBold
+            leftPadding: 6
+            bottomPadding: 3
+          }
+
+          Flickable {
+            id: pinPickerListFlick
+            width: pinPickerCol.width
+            height: Math.min(pinPickerListCol.implicitHeight, pinPickerPopup.maxBoardListHeight)
+            clip: true
+            interactive: contentHeight > height
+            contentWidth: width
+            contentHeight: pinPickerListCol.implicitHeight
+            boundsBehavior: Flickable.StopAtBounds
+
+            WheelHandler {
+              acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+              target: null
+              onWheel: function (event) { Util.wheelScroll(pinPickerListFlick, event, 84) }
+            }
+
+            Column {
+              id: pinPickerListCol
+              width: pinPickerListFlick.width
+              spacing: 3
+
+              Repeater {
+                model: root.pinboards
+                delegate: Rectangle {
+                  required property string modelData
+                  readonly property bool checked: root.isPinPickerEntryInBoard(modelData)
+                  width: pinPickerListCol.width
+                  height: 28
+                  radius: root.controlRadius
+                  color: pickMa.containsMouse ? Style.hoverFillFor(root.foreground, root.accent) : "transparent"
+
+                  Row {
+                    anchors.fill: parent
+                    anchors.leftMargin: 8
+                    anchors.rightMargin: 8
+                    spacing: 8
+
+                    OpticalGlyph {
+                      width: 14
+                      height: 14
+                      text: checked ? "󰄬" : "󰐃"
+                      fontFamily: root.fontFamily
+                      fontSize: Style.font.iconSmall
+                      color: checked ? root.accent : Util.alpha(root.foreground, 0.36)
+                      anchors.verticalCenter: parent.verticalCenter
+                    }
+
+                    Text {
+                      text: modelData
+                      textFormat: Text.PlainText
+                      color: checked ? root.selectedText : root.foreground
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.body
+                      elide: Text.ElideRight
+                      width: parent.width - 22
+                      anchors.verticalCenter: parent.verticalCenter
+                    }
+                  }
+
+                  MouseArea {
+                    id: pickMa
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.togglePinPickerBoard(modelData)
+                  }
+                }
+              }
+            }
+          }
+
+          Rectangle {
+            width: pinPickerCol.width
+            height: 1
+            color: Util.alpha(root.foreground, 0.10)
+          }
+
+          Rectangle {
+            width: pinPickerCol.width
+            height: 28
+            radius: root.controlRadius
+            color: newPickBoardMa.containsMouse ? Style.hoverFillFor(root.foreground, root.accent) : "transparent"
+
+            Row {
+              anchors.fill: parent
+              anchors.leftMargin: 8
+              anchors.rightMargin: 8
+              spacing: 8
+
+              OpticalGlyph {
+                width: 14
+                height: 14
+                text: "󰐕"
+                fontFamily: root.fontFamily
+                fontSize: Style.font.iconSmall
+                color: root.metaColor
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              Text {
+                text: "New board..."
+                textFormat: Text.PlainText
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+                anchors.verticalCenter: parent.verticalCenter
+              }
+            }
+
+            MouseArea {
+              id: newPickBoardMa
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.beginCreateBoard()
+            }
+          }
+        }
+      }
+
       // Shortcuts panel — inside the bar; above the bar is clipped by barClipper.
-      Rectangle {
+      BorderSurface {
+        id: shortcutsPopup
         visible: root.shortcutsOpen
         anchors.top: parent.top
-        anchors.topMargin: 48
+        anchors.topMargin: bar.contentTopInset + headerRow.height + 8
         anchors.right: parent.right
-        anchors.rightMargin: 8
+        anchors.rightMargin: bar.contentRightInset
         width: 260
-        height: shortcutsCol.implicitHeight + 20
-        color: root.background
-        border.color: root.border
-        border.width: 1
-        radius: 0
+        height: shortcutsCol.implicitHeight + contentTopInset + contentBottomInset
+        color: root.popupBackground
+        borderSpec: root.popupBorderSpec
+        radius: root.cardRadius
+        padding: 10
         z: 30
 
         Column {
@@ -1354,7 +2551,9 @@ Item {
           anchors.left: parent.left
           anchors.right: parent.right
           anchors.top: parent.top
-          anchors.margins: 10
+          anchors.topMargin: shortcutsPopup.contentTopInset
+          anchors.rightMargin: shortcutsPopup.contentRightInset
+          anchors.leftMargin: shortcutsPopup.contentLeftInset
           spacing: 4
 
           Text {
@@ -1366,8 +2565,11 @@ Item {
           Repeater {
             model: [
               { key: "← →", action: "Select" },
+              { key: "Space", action: "Quick Look" },
               { key: "Enter", action: "Paste" },
-              { key: "Click", action: "Copy" },
+              { key: "Ctrl+P", action: "Pin / unpin" },
+              { key: "Tab", action: "Switch board" },
+              { key: "Ctrl+N", action: "New board" },
               { key: "Ctrl+C", action: "Copy & close" },
               { key: "Drag", action: "Drop into apps" },
               { key: "Del", action: "Delete" },
@@ -1451,16 +2653,61 @@ Item {
           }
           return
         }
+        if (root.creatingBoard || root.renamingBoard !== "") {
+          if (event.key === Qt.Key_Escape) {
+            root.cancelBoardEdits()
+            root.restoreBarKeyFocus()
+            event.accepted = true
+          }
+          return
+        }
+        if (root.pinPickerOpen && event.key === Qt.Key_Escape) {
+          root.closePinPicker()
+          event.accepted = true
+          return
+        }
         if (root.searchOpen)
           return
 
         var ctrl = !!(event.modifiers & Qt.ControlModifier)
+        var shift = !!(event.modifiers & Qt.ShiftModifier)
 
         if (event.key === Qt.Key_Escape) {
-          if (root.shortcutsOpen)
+          if (root.previewOpen)
+            root.previewOpen = false
+          else if (root.pinPickerOpen)
+            root.closePinPicker()
+          else if (root.shortcutsOpen)
             root.shortcutsOpen = false
           else
             root.dismiss()
+          event.accepted = true
+        } else if (event.key === Qt.Key_Space && !ctrl) {
+          root.togglePreview()
+          event.accepted = true
+        } else if (root.previewOpen && event.key === Qt.Key_Up) {
+          root.scrollPreviewBy(-60)
+          event.accepted = true
+        } else if (root.previewOpen && event.key === Qt.Key_Down) {
+          root.scrollPreviewBy(60)
+          event.accepted = true
+        } else if (root.previewOpen && event.key === Qt.Key_PageUp) {
+          root.scrollPreviewBy(-240)
+          event.accepted = true
+        } else if (root.previewOpen && event.key === Qt.Key_PageDown) {
+          root.scrollPreviewBy(240)
+          event.accepted = true
+        } else if (event.key === Qt.Key_Tab) {
+          root.cycleBoard(1)
+          event.accepted = true
+        } else if (event.key === Qt.Key_Backtab) {
+          root.cycleBoard(-1)
+          event.accepted = true
+        } else if (ctrl && event.key === Qt.Key_Left) {
+          root.cycleBoard(-1)
+          event.accepted = true
+        } else if (ctrl && event.key === Qt.Key_Right) {
+          root.cycleBoard(1)
           event.accepted = true
         } else if (event.key === Qt.Key_Left) {
           root.select(-1)
@@ -1476,6 +2723,15 @@ Item {
           event.accepted = true
         } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
           root.pasteSelected()
+          event.accepted = true
+        } else if (ctrl && event.key === Qt.Key_P) {
+          if (shift)
+            root.togglePinForDisplayIndex(root.selectedIndex, true)
+          else
+            root.quickPinSelected()
+          event.accepted = true
+        } else if (ctrl && event.key === Qt.Key_N) {
+          root.beginCreateBoard()
           event.accepted = true
         } else if (ctrl && (event.key === Qt.Key_C)) {
           root.copySelected(true, true)
@@ -1495,10 +2751,10 @@ Item {
         } else if (event.key === Qt.Key_Question || (event.key === Qt.Key_Slash && ctrl)) {
           root.shortcutsOpen = !root.shortcutsOpen
           event.accepted = true
-        } else if (event.key === Qt.Key_Delete || event.key === Qt.Key_Backspace) {
+        } else if (event.key === Qt.Key_Delete) {
           root.removeSelected()
           event.accepted = true
-        } else if (!ctrl && event.text && event.text.length === 1 && event.text.charCodeAt(0) >= 32 && event.text.charCodeAt(0) !== 127) {
+        } else if (!ctrl && event.text && event.text.length === 1 && event.text.charCodeAt(0) > 32 && event.text.charCodeAt(0) !== 127) {
           root.openSearch(event.text)
           event.accepted = true
         }

@@ -21,10 +21,10 @@ CREATE TABLE IF NOT EXISTS clips (
   kind TEXT,
   keep TEXT,
   keep_until REAL,
-  ts REAL NOT NULL
+  ts REAL NOT NULL,
+  board TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_clips_ts ON clips(ts DESC);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_clips_hash ON clips(hash) WHERE hash != '';
 """
 
 
@@ -39,6 +39,59 @@ def stamp_path(db: str) -> str:
   return db + ".stamp"
 
 
+def picker_guard_path(db: str) -> str:
+  return os.path.join(os.path.dirname(os.path.abspath(db)), "qml-picker-image")
+
+
+def managed_image_dir(db: str) -> str:
+  return os.path.realpath(
+    os.path.join(os.path.dirname(os.path.abspath(db)), "qml-images")
+  )
+
+
+def is_managed_image(path: str, img_dir: str) -> bool:
+  p = str(path or "")
+  if not p or ".." in p:
+    return False
+  try:
+    real = os.path.realpath(p)
+  except OSError:
+    return False
+  return real.startswith(img_dir + os.sep)
+
+
+def read_picker_guard(db: str) -> str:
+  try:
+    with open(picker_guard_path(db), encoding="utf-8") as f:
+      return f.read().strip()
+  except OSError:
+    return ""
+
+
+def referenced_image_paths(conn: sqlite3.Connection) -> set[str]:
+  rows = conn.execute(
+    "SELECT DISTINCT path FROM clips WHERE type = 'image' AND path IS NOT NULL AND path != ''"
+  ).fetchall()
+  return {str(r[0]) for r in rows}
+
+
+def unlink_orphaned_images(
+  db: str, candidates: set[str], still_referenced: set[str]
+) -> None:
+  if not candidates:
+    return
+  guard = read_picker_guard(db)
+  img_dir = managed_image_dir(db)
+  for path in candidates:
+    if path in still_referenced or (guard and path == guard):
+      continue
+    if is_managed_image(path, img_dir) and os.path.isfile(path) and not os.path.islink(path):
+      try:
+        os.unlink(path)
+      except OSError:
+        pass
+
+
 def json_legacy_path(db: str) -> str:
   return os.path.join(os.path.dirname(db), "qml-history.json")
 
@@ -47,11 +100,50 @@ def connect(db: str) -> sqlite3.Connection:
   parent = os.path.dirname(db)
   if parent:
     os.makedirs(parent, mode=0o700, exist_ok=True)
-  conn = sqlite3.connect(db)
+  conn = sqlite3.connect(db, timeout=5.0)
   conn.row_factory = sqlite3.Row
-  conn.execute("PRAGMA journal_mode=WAL")
+  conn.execute("PRAGMA busy_timeout=5000")
+  mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0] or "").lower()
+  if mode != "wal":
+    try:
+      conn.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.OperationalError:
+      pass
   conn.execute("PRAGMA synchronous=NORMAL")
   conn.executescript(SCHEMA)
+  cols = {
+    row["name"]
+    for row in conn.execute("PRAGMA table_info(clips)").fetchall()
+  }
+  has_legacy_idx = conn.execute(
+    "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_clips_hash'"
+  ).fetchone() is not None
+  has_board_idx = conn.execute(
+    "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_clips_board_hash'"
+  ).fetchone() is not None
+  if "board" not in cols or has_legacy_idx or not has_board_idx:
+    conn.isolation_level = None
+    try:
+      conn.execute("BEGIN IMMEDIATE")
+      cols = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(clips)").fetchall()
+      }
+      if "board" not in cols:
+        conn.execute("ALTER TABLE clips ADD COLUMN board TEXT NOT NULL DEFAULT ''")
+      conn.execute("DROP INDEX IF EXISTS idx_clips_hash")
+      conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_clips_board_ts ON clips(board, ts DESC)"
+      )
+      conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_clips_board_hash ON clips(board, hash) WHERE hash != ''"
+      )
+      conn.execute("COMMIT")
+    except Exception:
+      conn.execute("ROLLBACK")
+      raise
+    finally:
+      conn.isolation_level = ""
   try:
     os.chmod(db, 0o600)
   except OSError:
@@ -82,6 +174,9 @@ def row_to_entry(row: sqlite3.Row) -> dict:
     entry["keep_until"] = None
   else:
     entry["keep_until"] = float(row["keep_until"])
+  board = str(row["board"] or "").strip() if "board" in row.keys() else ""
+  if board:
+    entry["board"] = board
   if row["type"] == "image":
     entry["path"] = row["path"] or ""
     entry["mime"] = row["mime"] or "image/png"
@@ -94,7 +189,9 @@ def insert_entry(conn: sqlite3.Connection, item: dict) -> None:
   typ = str(item.get("type") or "")
   if typ not in ("text", "image"):
     return
-  keep_until = item.get("keep_until", None)
+  board = str(item.get("board") or "").strip()
+  keep = "forever" if board else str(item.get("keep") or "1d")
+  keep_until = None if board else item.get("keep_until", None)
   if keep_until is not None:
     try:
       keep_until = float(keep_until)
@@ -102,9 +199,9 @@ def insert_entry(conn: sqlite3.Connection, item: dict) -> None:
       keep_until = None
   conn.execute(
     """
-    INSERT INTO clips
-      (type, hash, text, path, mime, kind, keep, keep_until, ts)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT OR REPLACE INTO clips
+      (type, hash, text, path, mime, kind, keep, keep_until, ts, board)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """,
     (
       typ,
@@ -116,19 +213,81 @@ def insert_entry(conn: sqlite3.Connection, item: dict) -> None:
         item.get("kind")
         or ("Image" if typ == "image" else "Text")
       ),
-      str(item.get("keep") or "1d"),
+      keep,
       keep_until,
       float(item.get("ts") or time.time()),
+      board,
     ),
   )
 
 
-def replace_all(conn: sqlite3.Connection, items: list) -> None:
-  conn.execute("DELETE FROM clips")
-  for item in items:
-    if isinstance(item, dict):
+def replace_all(conn: sqlite3.Connection, db: str, items: list) -> None:
+  conn.isolation_level = None
+  try:
+    conn.execute("BEGIN IMMEDIATE")
+    before = referenced_image_paths(conn)
+    conn.execute("DELETE FROM clips")
+    for item in items:
+      if isinstance(item, dict):
+        insert_entry(conn, item)
+    after = referenced_image_paths(conn)
+    unlink_orphaned_images(db, before - after, after)
+    conn.execute("COMMIT")
+  except Exception:
+    conn.execute("ROLLBACK")
+    raise
+  finally:
+    conn.isolation_level = ""
+
+
+def replace_scope(
+  conn: sqlite3.Connection, db: str, items: list, boards_only: bool
+) -> None:
+  conn.isolation_level = None
+  try:
+    conn.execute("BEGIN IMMEDIATE")
+    before = referenced_image_paths(conn)
+    if boards_only:
+      conn.execute("DELETE FROM clips WHERE board != ''")
+    else:
+      conn.execute("DELETE FROM clips WHERE board = ''")
+    for item in items:
+      if not isinstance(item, dict):
+        continue
+      board = str(item.get("board") or "").strip()
+      if boards_only and not board:
+        continue
+      if not boards_only and board:
+        continue
       insert_entry(conn, item)
-  conn.commit()
+    after = referenced_image_paths(conn)
+    unlink_orphaned_images(db, before - after, after)
+    conn.execute("COMMIT")
+  except Exception:
+    conn.execute("ROLLBACK")
+    raise
+  finally:
+    conn.isolation_level = ""
+
+
+def cmd_prune_image(db: str, path: str) -> int:
+  target = str(path or "").strip()
+  if not target:
+    return 0
+  conn = connect(db)
+  conn.isolation_level = None
+  try:
+    conn.execute("BEGIN IMMEDIATE")
+    after = referenced_image_paths(conn)
+    unlink_orphaned_images(db, {target}, after)
+    conn.execute("COMMIT")
+  except Exception:
+    conn.execute("ROLLBACK")
+    raise
+  finally:
+    conn.isolation_level = ""
+    conn.close()
+  return 0
 
 
 def migrate_json_if_needed(conn: sqlite3.Connection, db: str) -> bool:
@@ -145,7 +304,7 @@ def migrate_json_if_needed(conn: sqlite3.Connection, db: str) -> bool:
     return False
   if not isinstance(data, list) or not data:
     return False
-  replace_all(conn, data)
+  replace_all(conn, db, data)
   migrated = legacy + ".migrated"
   try:
     os.replace(legacy, migrated)
@@ -168,7 +327,7 @@ def cmd_list(db: str) -> int:
   return 0
 
 
-def cmd_save(db: str, source: str) -> int:
+def cmd_save(db: str, source: str, scope: str = "all") -> int:
   if source == "-":
     raw = sys.stdin.read()
   else:
@@ -181,7 +340,12 @@ def cmd_save(db: str, source: str) -> int:
   if not isinstance(data, list):
     data = []
   conn = connect(db)
-  replace_all(conn, data)
+  if scope == "clipboard":
+    replace_scope(conn, db, data, boards_only=False)
+  elif scope == "boards":
+    replace_scope(conn, db, data, boards_only=True)
+  else:
+    replace_all(conn, db, data)
   conn.close()
   bump_stamp(db)
   return 0
@@ -190,7 +354,8 @@ def cmd_save(db: str, source: str) -> int:
 def usage() -> None:
   print(
     "Usage: history.py list [db]\n"
-    "       history.py save [db] [json-file|-]",
+    "       history.py save|save-clipboard|save-boards [db] [json-file|-]\n"
+    "       history.py prune-image [db] [image-path]",
     file=sys.stderr,
   )
 
@@ -205,7 +370,16 @@ def main(argv: list[str]) -> int:
     return cmd_list(db)
   if cmd == "save":
     source = argv[3] if len(argv) > 3 else "-"
-    return cmd_save(db, source)
+    return cmd_save(db, source, "all")
+  if cmd == "save-clipboard":
+    source = argv[3] if len(argv) > 3 else "-"
+    return cmd_save(db, source, "clipboard")
+  if cmd == "save-boards":
+    source = argv[3] if len(argv) > 3 else "-"
+    return cmd_save(db, source, "boards")
+  if cmd == "prune-image":
+    target = argv[3] if len(argv) > 3 else ""
+    return cmd_prune_image(db, target)
   usage()
   return 2
 

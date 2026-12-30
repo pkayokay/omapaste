@@ -25,9 +25,12 @@ function loadLibrary( file ) {
   const sandbox = { console }
   vm.createContext( sandbox )
   vm.runInContext( src + "\nthis.__exports = {" +
-    "KEEP_PRESETS,DEFAULT_KEEP,DEFAULT_MAX_ITEMS," +
+    "KEEP_PRESETS,DEFAULT_KEEP,DEFAULT_MAX_ITEMS,DEFAULT_PINBOARD,shouldSeedDemo,normalizeBoardName," +
     "keepByKey,nextKeep,keepUntilFrom,applyDefaultKeep,isExpired," +
-    "normalizeEntry,entryKey,parseHistory,addEntry,removeEntryAt,imagePathsRemoved,touchEntryAt," +
+    "normalizeEntry,baseEntryKey,entryKey,capHistory,normalizePinboards,parsePinboards," +
+    "boardsForEntry,isPinnedTo,pinEntryObjectToBoard,pinEntryToBoard,unpinEntryFromBoard,togglePinEntry," +
+    "renameBoardInHistory,removeBoardFromHistory,countForBoard," +
+    "parseHistory,addEntry,removeEntryAt,imagePathsRemoved,touchEntryAt," +
     "cycleKeepAt,renameKindAt,parseEntryJson,previewText,keepLabel," +
     "charLabel,matchesFilter,visibleHistory,displayRows,ageLabel," +
     "shouldReopenAfterDrag,cardDragPrepareAllowed,dragMimeData,isOmapasteImageRef,pruneOmapasteImageRefClips," +
@@ -201,6 +204,69 @@ assert( H.managedImagePathsOnly( [ "/home/u/.local/state/omapaste/qml-images/a.p
 // --- parseHistory ---
 assert( H.parseHistory( "not-json" ).length === 0, "parseHistory bad json" )
 assert( H.parseHistory( JSON.stringify( [ { type: "text", text: "z", hash: "hz" } ] ) ).length === 1, "parseHistory ok" )
+
+// --- Demo seeding opt-in ---
+assert( H.shouldSeedDemo( undefined ) === false, "demo seed disabled by default" )
+assert( H.shouldSeedDemo( "" ) === false, "demo seed disabled on empty string" )
+assert( H.shouldSeedDemo( "0" ) === false, "demo seed disabled on 0" )
+assert( H.shouldSeedDemo( "true" ) === false, "demo seed requires exact 1" )
+assert( H.shouldSeedDemo( "1" ) === true, "demo seed enabled on 1" )
+
+// --- Pinboards ---
+assert( H.normalizeBoardName( "  Work  " ) === "Work", "board name trims" )
+assert( H.normalizeBoardName( "Clipboard" ) === "", "board rejects reserved Clipboard" )
+assert( H.normalizeBoardName( "History" ) === "", "board rejects reserved History" )
+assert( H.normalizeBoardName( "a".repeat( 40 ) ).length === 24, "board name caps at 24" )
+
+let pinHist = [
+  H.normalizeEntry( { type: "text", text: "first clip", hash: "hp1", ts: now, keep: "1d" } ),
+  H.normalizeEntry( { type: "text", text: "second clip", hash: "hp2", ts: now - 10, keep: "1d" } )
+]
+pinHist = H.pinEntryToBoard( pinHist, 0, "Pinned", now + 1 )
+assert( pinHist.length === 3, "pin keeps original clip in clipboard history" )
+assert( pinHist[0].board === "Pinned" && pinHist[0].keep === "forever" && pinHist[0].keep_until === null, "pinned clip never expires" )
+assert( !H.isExpired( { type: "text", text: "x", hash: "hx", board: "Pinned", keep_until: now - 100 }, now ), "pinned clip exempt from expiry" )
+assert( H.isPinnedTo( pinHist, pinHist[1], "Pinned" ) === true, "isPinnedTo detects pinned match" )
+assert( H.countForBoard( pinHist, "", now ) === 2, "countForBoard clipboard" )
+assert( H.countForBoard( pinHist, "Pinned", now ) === 1, "countForBoard Pinned" )
+
+// Cap only evicts unpinned clipboard clips, never pinned clips
+let cappedHist = H.addEntry( pinHist, { type: "text", text: "third clip", hash: "hp3", ts: now + 2 }, 2, "1d" )
+assert( H.countForBoard( cappedHist, "", now + 2 ) === 2, "capHistory caps clipboard to max_items" )
+assert( H.countForBoard( cappedHist, "Pinned", now + 2 ) === 1, "capHistory preserves pinned clips" )
+
+// Display rows filter by board and mark pinned clips in clipboard view
+const clipRows = H.displayRows( pinHist, "", 40, now, "" )
+assert( clipRows.length === 2, "displayRows clipboard excludes pinned clones" )
+assert( clipRows[0].pinned === true && clipRows[1].pinned === false, "displayRows marks pinned state on clipboard cards" )
+const pinnedRows = H.displayRows( pinHist, "", 40, now, "Pinned" )
+assert( pinnedRows.length === 1 && pinnedRows[0].board === "Pinned", "displayRows shows only target pinboard" )
+
+// Toggle pin unpins when already pinned
+const toggledOff = H.togglePinEntry( pinHist, 1, "Pinned", now + 3 )
+assert( H.countForBoard( toggledOff, "Pinned", now + 3 ) === 0, "togglePinEntry unpins from clipboard" )
+assert( H.countForBoard( toggledOff, "", now + 3 ) === 2, "togglePinEntry preserves clipboard entry" )
+
+// Rename & delete board
+const renamedHist = H.renameBoardInHistory( pinHist, "Pinned", "Snippets" )
+assert( H.countForBoard( renamedHist, "Snippets", now ) === 1 && H.countForBoard( renamedHist, "Pinned", now ) === 0, "renameBoardInHistory moves clips" )
+const removedBoardHist = H.removeBoardFromHistory( renamedHist, "Snippets" )
+assert( H.countForBoard( removedBoardHist, "Snippets", now ) === 0 && H.countForBoard( removedBoardHist, "", now ) === 2, "removeBoardFromHistory keeps clipboard" )
+assert( H.parsePinboards( "", renamedHist ).indexOf( "Snippets" ) >= 0, "parsePinboards merges boards present in history" )
+
+// Stable object-based pinning after unpin shifts history indices
+const pickerTarget = pinHist[1]
+const afterUnpin = H.unpinEntryFromBoard( pinHist, pickerTarget, "Pinned" )
+const afterRepinWork = H.pinEntryObjectToBoard( afterUnpin, pickerTarget, "Work", now + 4 )
+assert( afterRepinWork[0].hash === pickerTarget.hash && afterRepinWork[0].board === "Work", "pinEntryObjectToBoard pins same clip after unpin" )
+assert( H.normalizePinboards( [ "constructor", "Pinned" ], [] ).indexOf( "constructor" ) >= 0, "normalizePinboards handles prototype property names" )
+const emojiBoard = H.normalizeBoardName( "a".repeat( 23 ) + "📌extra" )
+assert( emojiBoard === "a".repeat( 23 ) + "📌", "board name truncates at Unicode code-point boundary" )
+assert( Buffer.from( emojiBoard, "utf8" ).toString( "utf8" ) === emojiBoard, "board name has no lone surrogate" )
+assert(
+  H.entryKey( { type: "text", text: "z", board: "a:text" } ) !== H.entryKey( { type: "text", text: "text:z", board: "a" } ),
+  "entryKey tuple avoids delimiter collision across boards"
+)
 
 if ( failed ) {
   console.error( `\n${failed} failure(s)` )
