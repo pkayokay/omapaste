@@ -52,7 +52,8 @@ omarchy-shell shell summon io.github.pkayokay.omapaste '{}'
 | ↓ or Ctrl+click | Mark or unmark one card. ← → then move without losing the marks, and searching keeps them too |
 | Drag a card | Drop into another app |
 | Ctrl+C | Copy the highlighted or marked clips and close (for several clips, their text) |
-| Enter or double-click | Paste into the previous window and close. Marked clips paste in the numbered order, text joined by newlines and images one by one |
+| Enter | Paste into the previous window and close. Marked clips paste in the numbered order, text joined by newlines and images one by one |
+| Double-click a card | Paste just that card and close |
 | Ctrl+1–9 | Paste that card |
 | Delete | Remove the highlighted or marked clips. Marked clips hidden by a search are kept |
 | Ctrl+K | Cycle keep time (1h → 1d → 7d → forever) |
