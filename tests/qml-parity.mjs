@@ -36,7 +36,7 @@ function loadLibrary( file ) {
     "shouldReopenAfterDrag,cardDragPrepareAllowed,dragMimeData,isOmapasteImageRef,pruneOmapasteImageRefClips," +
     "cardPointerPressState,cardPointerMoveDecision,shouldSelectOnCardClick," +
     "shouldRestoreBarKeyFocusAfterCardSelect,shouldBlockCardDragAfterKindCommit," +
-    "isManagedImagePath,managedImagePathsOnly" +
+    "isManagedImagePath,managedImagePathsOnly,togglePick,rangePick,pasteParts" +
     "};", sandbox )
   return sandbox.__exports
 }
@@ -266,6 +266,26 @@ assert( Buffer.from( emojiBoard, "utf8" ).toString( "utf8" ) === emojiBoard, "bo
 assert(
   H.entryKey( { type: "text", text: "z", board: "a:text" } ) !== H.entryKey( { type: "text", text: "text:z", board: "a" } ),
   "entryKey tuple avoids delimiter collision across boards"
+)
+
+// Multi-select picks and paste grouping
+const same = ( a, b ) => JSON.stringify( a ) === JSON.stringify( b )
+const cards = [ "new", "b", "c", "old" ]
+assert( same( H.rangePick( cards, 0, 2, [] ), [ "c", "b", "new" ] ), "rangePick pastes in copied order" )
+assert( same( H.rangePick( cards, 2, 0, [] ), [ "c", "b", "new" ] ), "rangePick order ignores direction" )
+assert( same( H.rangePick( cards, 1, 1, [ "old" ] ), [ "old" ] ), "rangePick back to the start keeps only earlier marks" )
+assert( same( H.rangePick( cards, 1, 2, [ "old", "b" ] ), [ "old", "c", "b" ] ), "rangePick adds to earlier marks" )
+assert( same( H.togglePick( [ "c" ], "new" ), [ "c", "new" ] ), "togglePick keeps marking order" )
+assert( same( H.togglePick( [ "c", "new" ], "c" ), [ "new" ] ), "togglePick unmarks" )
+const textRow = ( t ) => ( { entryType: "text", fullText: t } )
+const imageRow = { entryType: "image", path: "/x.png", mime: "image/png", hash: "hx" }
+assert(
+  same( H.pasteParts( [ textRow( "one" ), textRow( "two" ), imageRow, textRow( "three" ) ] ), [
+    { type: "text", text: "one\ntwo" },
+    { type: "image", path: "/x.png", mime: "image/png", hash: "hx" },
+    { type: "text", text: "three" }
+  ] ),
+  "pasteParts joins neighbouring text and keeps images separate"
 )
 
 if ( failed ) {

@@ -51,6 +51,10 @@ focus_address() {
   fi
 }
 
+active_address() {
+  hyprctl activewindow -j 2>/dev/null | jq -r '.address // empty' 2>/dev/null || true
+}
+
 window_is_terminal() {
   local address="${1:-}"
   local json class
@@ -71,7 +75,10 @@ window_is_terminal() {
 send_paste() {
   local paste_keys="${1:-auto}"
   local address="${2:-}"
+  local target="${3:-}"
   sleep 0.12
+  # Never paste into a window the user switched to partway through a batch.
+  [[ -z "$target" || "$(active_address)" == "$target" ]] || return 1
   case "$paste_keys" in
     shift-insert)
       wtype -M shift -k Insert -m shift 2>/dev/null || true
@@ -129,8 +136,33 @@ paste-image)
   focus_address "$address"
   send_paste "$paste_keys" "$address"
   ;;
+paste-many)
+  # stdin: JSON array of { type: "text", text } / { type: "image", path, mime, hash }.
+  address="${1:-}"
+  paste_keys="${2:-auto}"
+  parts=$(cat)
+  part() { printf '%s' "$parts" | jq -j --argjson i "$1" ".[\$i].$2 // empty"; }
+  count=$(printf '%s' "$parts" | jq 'length')
+  focus_address "$address"
+  target=$(active_address)
+  target=${target:-$address}
+  for ((i = 0; i < count; i++)); do
+    # Let the app read the previous part before replacing the clipboard.
+    ((i == 0)) || sleep 0.35
+    if [[ "$(part "$i" type)" == "image" ]]; then
+      path=$(part "$i" path)
+      managed_image_path "$path" || continue
+      remember_ignore "$(part "$i" hash)"
+      wl-copy --type "$(part "$i" mime)" <"$path"
+    else
+      remember_ignore ""
+      part "$i" text | wl-copy
+    fi
+    send_paste "$paste_keys" "$address" "$target" || break
+  done
+  ;;
 *)
-  echo "Usage: $0 arm-ignore|copy-text|paste-text|copy-image|paste-image ..." >&2
+  echo "Usage: $0 arm-ignore|copy-text|paste-text|copy-image|paste-image|paste-many ..." >&2
   exit 2
   ;;
 esac

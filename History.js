@@ -682,6 +682,7 @@ function displayRows(history, filter, limit, nowSecs, boardName) {
     if (!entry || entry.board !== targetBoard || isExpired(entry, now) || !matchesFilter(entry, filter))
       continue
     rows.push({
+      clipKey: entryKey(entry),
       entryType: entry.type,
       fullText: entry.type === "text" ? entry.text : "",
       previewText: previewText(entry),
@@ -700,6 +701,39 @@ function displayRows(history, filter, limit, nowSecs, boardName) {
     })
   }
   return rows
+}
+
+// Multi-select: clip keys in the order they were marked, which is paste order.
+function togglePick(picks, key) {
+  return picks.indexOf(key) >= 0
+    ? picks.filter(function (k) { return k !== key })
+    : picks.concat([key])
+}
+
+// Cards run newest first, so a range is reversed to paste in the order it was copied.
+// base is what was already marked before the range started.
+function rangePick(keys, from, to, base) {
+  var range = keys.slice(Math.min(from, to), Math.max(from, to) + 1).reverse()
+  if (range.length < 2)
+    return base
+  return base.filter(function (k) { return range.indexOf(k) < 0 }).concat(range)
+}
+
+// The clipboard holds one thing at a time, so neighbouring text clips merge into
+// a single paste and each image is its own.
+function pasteParts(rows) {
+  var parts = []
+  for (var i = 0; i < rows.length; i++) {
+    var row = rows[i]
+    var last = parts[parts.length - 1]
+    if (row.entryType === "image")
+      parts.push({ type: "image", path: row.path, mime: row.mime || "image/png", hash: row.hash || "" })
+    else if (last && last.type === "text")
+      last.text += "\n" + row.fullText
+    else
+      parts.push({ type: "text", text: row.fullText })
+  }
+  return parts
 }
 
 function ageLabel(ts, nowSecs) {

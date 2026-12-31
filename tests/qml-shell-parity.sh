@@ -101,6 +101,27 @@ else
   ok "paste rejects path outside qml-images"
 fi
 
+# --- paste.sh paste-many pastes each part in order (stubbed clipboard and keys) ---
+MANY="$TMP/many"
+mkdir -p "$MANY"
+export MANY_LOG="$TMP/many.log"
+printf '%s\n' '#!/bin/bash' 'echo "copy ${2:-text} $(sha256sum | cut -c1-64)" >>"$MANY_LOG"' >"$MANY/wl-copy"
+printf '%s\n' '#!/bin/bash' 'echo key >>"$MANY_LOG"' >"$MANY/wtype"
+chmod +x "$MANY/wl-copy" "$MANY/wtype"
+jq -cn --arg good "$ipath" --arg evil "$outside" --arg hash "$ihash" '[
+  {type:"text", text:"one\ntwo $(x) \"q\""},
+  {type:"image", path:$evil, mime:"image/png", hash:"evil"},
+  {type:"image", path:$good, mime:"image/png", hash:$hash},
+  {type:"text", text:"three"}
+]' | PATH="$MANY:$PATH" "$ROOT/paste.sh" paste-many "" ctrl-v
+expected="copy text $(printf 'one\ntwo $(x) "q"' | sha256sum | cut -c1-64)
+key
+copy image/png $ihash
+key
+copy text $(printf 'three' | sha256sum | cut -c1-64)
+key"
+[[ "$(cat "$MANY_LOG")" == "$expected" ]] && ok "paste-many keeps order and skips unmanaged image" || bad "paste-many log: $(cat "$MANY_LOG")"
+
 # --- capture sanitizes evil mime extensions ---
 evil_out=$(cat "$png" | "$ROOT/capture.sh" 'image/../../../tmp/evil' || true)
 if [[ -n "$evil_out" ]]; then

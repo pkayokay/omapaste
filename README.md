@@ -48,18 +48,20 @@ omarchy-shell shell summon io.github.pkayokay.omapaste '{}'
 | Super+Shift+V (if bound) | Toggle the bar |
 | ← → | Select a clip (also copies it) |
 | Click a card | Select and copy |
+| Shift+← → or Shift+click | Mark a range. It pastes in the order you copied it |
+| ↓ or Ctrl+click | Mark or unmark one card. ← → then move without losing the marks, and searching keeps them too |
 | Drag a card | Drop into another app |
-| Ctrl+C | Copy the highlighted clip and close |
-| Enter or double-click | Paste into the previous window and close |
+| Ctrl+C | Copy the highlighted or marked clips and close (for several clips, their text) |
+| Enter or double-click | Paste into the previous window and close. Marked clips paste in the numbered order, text joined by newlines and images one by one |
 | Ctrl+1–9 | Paste that card |
-| Delete or Backspace | Remove the highlighted clip (Backspace edits search if it has text) |
+| Delete | Remove the highlighted or marked clips. Marked clips hidden by a search are kept |
 | Ctrl+K | Cycle keep time (1h → 1d → 7d → forever) |
 | Double-click kind label | Rename |
 | Type | Search |
 | Clear (✕) while searching | Clear the search query |
 | `?` (key) | Shortcut list |
 | `?` (header button) | Open GitHub issues and close |
-| Esc | Close shortcuts, then search, then the bar |
+| Esc | Close shortcuts, then search, then clear marks, then close the bar |
 
 ## Why not the built-in Omarchy clipboard?
 

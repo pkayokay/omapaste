@@ -28,6 +28,12 @@ Item {
   property string kindEditText: ""
   property string filterText: ""
   property int selectedIndex: 0
+  // Marked clip keys in paste order. selectedIndex is only the cursor once anything
+  // is marked, and marks survive a search that hides their cards.
+  property var picks: []
+  // Card a Shift range grows from (-1 when none), and what was marked before it.
+  property int rangeFrom: -1
+  property var rangeBase: []
   property int displayRevision: 0
   property string activeBoard: ""
   property var pinboards: [History.DEFAULT_PINBOARD]
@@ -79,6 +85,7 @@ Item {
   property var selectedCardBorderSpec: Omarchy.Color.menu.selectedBorder.a > 0.01
       ? Border.surfaceSpec("menu", "selected-border", selectedBorder, 2)
       : Border.flat(selectedBorder, 2)
+  property var cursorCardBorderSpec: Border.flat(accent, 2)
   property color selectedText: Omarchy.Color.menu.selectedText
   property color cardBackground: Util.alpha(foreground, 0.05)
   property color cardBorder: Util.alpha(foreground, 0.08)
@@ -192,6 +199,7 @@ Item {
     root.renamingBoard = ""
     root.renameBoardText = ""
     root.selectedIndex = 0
+    root.picks = []
     root.shortcutsOpen = false
     root.kindEditing = false
     root.pendingPasteArgv = null
@@ -728,6 +736,7 @@ Item {
     for (var i = 0; i < rows.length; i++) {
       var row = rows[i]
       displayModel.append({
+        clipKey: row.clipKey,
         entryType: row.entryType,
         fullText: row.fullText,
         previewText: row.previewText,
@@ -749,6 +758,8 @@ Item {
     } else if (root.selectedIndex >= displayModel.count) {
       root.selectedIndex = displayModel.count - 1
     }
+    root.rangeFrom = -1
+    root.dropMissingPicks()
     root.displayRevision++
     Qt.callLater(function () {
       if (displayModel.count > 0)
@@ -763,28 +774,45 @@ Item {
     root.rebuildDisplay()
   }
 
-  function select(delta) {
+  function select(delta, extend) {
+    var next = root.selectedIndex + delta
+    if (next >= 0 && next < displayModel.count)
+      root.selectAbsolute(next, extend)
+  }
+
+  // Moves the cursor. With extend, also marks everything from where the range started.
+  function selectAbsolute(index, extend) {
     if (displayModel.count === 0)
       return
     root.commitKindEditIfNeeded()
-    var next = root.selectedIndex + delta
-    if (next < 0 || next >= displayModel.count)
-      return
-    root.selectedIndex = next
+    if (!extend) {
+      root.rangeFrom = -1
+    } else if (root.rangeFrom < 0) {
+      root.rangeFrom = root.selectedIndex
+      root.rangeBase = root.picks
+    }
+    root.selectedIndex = Math.max(0, Math.min(index, displayModel.count - 1))
+    if (extend)
+      root.picks = History.rangePick(root.displayKeys(), root.rangeFrom, root.selectedIndex, root.rangeBase)
     if (root.previewOpen && previewTextFlick)
       previewTextFlick.contentY = 0
     cardList.positionViewAtIndex(root.selectedIndex, ListView.Contain)
+    if (extend || !root.picks.length)
+      root.copySelected(false)
+  }
+
+  function toggleMark() {
+    var row = root.currentRow()
+    if (!row)
+      return
+    root.rangeFrom = -1
+    root.picks = History.togglePick(root.picks, row.clipKey)
     root.copySelected(false)
   }
 
-  function selectAbsolute(index) {
-    if (displayModel.count === 0)
-      return
-    root.commitKindEditIfNeeded()
-    root.selectedIndex = Math.max(0, Math.min(index, displayModel.count - 1))
-    if (root.previewOpen && previewTextFlick)
-      previewTextFlick.contentY = 0
-    cardList.positionViewAtIndex(root.selectedIndex, ListView.Contain)
+  function clearMarks() {
+    root.rangeFrom = -1
+    root.picks = []
     root.copySelected(false)
   }
 
@@ -792,6 +820,55 @@ Item {
     if (displayModel.count === 0 || root.selectedIndex < 0 || root.selectedIndex >= displayModel.count)
       return null
     return displayModel.get(root.selectedIndex)
+  }
+
+  function displayKeys() {
+    var keys = []
+    for (var i = 0; i < displayModel.count; i++)
+      keys.push(displayModel.get(i).clipKey)
+    return keys
+  }
+
+  // Every live clip on this board by key, including ones the search is hiding.
+  function boardRowsByKey() {
+    var byKey = {}
+    History.displayRows(root.history, "", Math.max(1, root.history.length), Date.now() / 1000, root.activeBoard)
+      .forEach(function (row) { byKey[row.clipKey] = row })
+    return byKey
+  }
+
+  // What Enter, Ctrl+C and Delete act on: the marked clips, else the current one.
+  function selectedRows() {
+    if (!root.picks.length) {
+      var row = root.currentRow()
+      return row ? [row] : []
+    }
+    var byKey = root.boardRowsByKey()
+    return root.picks.map(function (key) { return byKey[key] }).filter(Boolean)
+  }
+
+  // Clips can expire, be deleted, or belong to another board while they are marked.
+  function dropMissingPicks() {
+    if (!root.picks.length)
+      return
+    var byKey = root.boardRowsByKey()
+    root.picks = root.picks.filter(function (key) { return !!byKey[key] })
+  }
+
+  // Shift marks the range from the current card, Ctrl marks or unmarks one card.
+  function clickCard(index, modifiers) {
+    if (modifiers & Qt.ShiftModifier) {
+      root.selectAbsolute(index, true)
+    } else if (modifiers & Qt.ControlModifier) {
+      // The first Ctrl+click also keeps the card that was already highlighted.
+      if (!root.picks.length && index !== root.selectedIndex)
+        root.toggleMark()
+      root.selectedIndex = index
+      root.toggleMark()
+    } else {
+      root.picks = []
+      root.selectAbsolute(index)
+    }
   }
 
   function copyRow(row, reorder, sync) {
@@ -804,18 +881,27 @@ Item {
       else
         Quickshell.execDetached(argv)
     } else {
-      copyTextProc.textContent = row.fullText
-      copyTextProc.hash = row.hash || ""
-      copyTextProc.command = [root.pasteScript, "copy-text", copyTextProc.hash]
-      copyTextProc.stdinEnabled = true
-      copyTextProc.running = true
+      root.copyText(row.fullText, row.hash)
     }
     if (reorder)
       root.pendingTouchIndex = row.historyIndex
   }
 
+  function copyText(text, hash) {
+    copyTextProc.textContent = text
+    copyTextProc.command = [root.pasteScript, "copy-text", hash || ""]
+    copyTextProc.stdinEnabled = true
+    copyTextProc.running = true
+  }
+
   function copySelected(closeAfter, reorder) {
-    root.copyRow(root.currentRow(), reorder)
+    var rows = root.selectedRows()
+    // One copy can't hold text and images together, so a multi-select copies its text.
+    var texts = rows.filter(function (row) { return row.entryType !== "image" })
+    if (rows.length > 1 && texts.length)
+      root.copyText(History.pasteParts(texts)[0].text, "")
+    else
+      root.copyRow(rows[rows.length - 1], reorder)
     if (closeAfter)
       root.dismiss()
   }
@@ -885,6 +971,7 @@ Item {
       return
     if (row.entryType === "image" && !row.path)
       return
+    root.picks = []
     root.selectedIndex = index
     Util.execArgv([root.pasteScript, "arm-ignore", row.hash || "", "15"])
     root.copyRow(row, false, true)
@@ -906,13 +993,29 @@ Item {
   }
 
   function pasteSelected() {
-    root.pasteIndex(root.selectedIndex)
+    var rows = root.selectedRows()
+    if (rows.length < 2) {
+      root.pasteRow(rows[0])
+      return
+    }
+    root.queueStdinPaste(JSON.stringify(History.pasteParts(rows)),
+      ["paste-many", root.priorAddress, root.config.paste_keys || "auto"])
+    root.dismiss()
+  }
+
+  function queueStdinPaste(text, args) {
+    root.pendingPasteArgv = null
+    pasteTextProc.textContent = text
+    pasteTextProc.command = [root.pasteScript].concat(args)
+    pasteAfterHideTimer.usePasteProc = true
   }
 
   function pasteIndex(index) {
-    if (index < 0 || index >= displayModel.count)
-      return
-    var row = displayModel.get(index)
+    if (index >= 0 && index < displayModel.count)
+      root.pasteRow(displayModel.get(index))
+  }
+
+  function pasteRow(row) {
     if (!row)
       return
     var keys = root.config.paste_keys || "auto"
@@ -923,23 +1026,25 @@ Item {
         row.hash || "", root.priorAddress, keys
       ]
     } else {
-      root.pendingPasteArgv = null
-      pasteTextProc.textContent = row.fullText
-      pasteTextProc.hash = row.hash || ""
-      pasteTextProc.address = root.priorAddress
-      pasteTextProc.keys = keys
-      pasteAfterHideTimer.usePasteProc = true
+      root.queueStdinPaste(row.fullText, ["paste-text", row.hash || "", root.priorAddress, keys])
     }
     root.dismiss()
   }
 
   function removeSelected() {
-    var row = root.currentRow()
-    if (!row)
+    // Never delete a marked clip the search is hiding.
+    var visible = root.displayKeys()
+    var rows = root.selectedRows().filter(function (row) { return visible.indexOf(row.clipKey) >= 0 })
+    if (!rows.length)
       return
     var keepIndex = root.selectedIndex
-    var scope = row.board ? "boards" : "clipboard"
-    root.commitHistory(History.removeEntryAt(root.history, row.historyIndex), scope)
+    var scope = rows[0].board ? "boards" : "clipboard"
+    var next = root.history
+    // Highest index first so the remaining indices stay valid.
+    rows.map(function (row) { return row.historyIndex })
+      .sort(function (a, b) { return b - a })
+      .forEach(function (index) { next = History.removeEntryAt(next, index) })
+    root.commitHistory(next, scope)
     root.rebuildDisplay()
     if (displayModel.count === 0)
       root.selectedIndex = 0
@@ -1103,7 +1208,6 @@ Item {
     id: copyTextProc
     running: false
     property string textContent: ""
-    property string hash: ""
     stdinEnabled: true
     onStarted: {
       write(textContent)
@@ -1118,9 +1222,6 @@ Item {
     id: pasteTextProc
     running: false
     property string textContent: ""
-    property string hash: ""
-    property string address: ""
-    property string keys: ""
     stdinEnabled: true
     onStarted: {
       write(textContent)
@@ -1145,10 +1246,6 @@ Item {
     property bool usePasteProc: false
     onTriggered: {
       if (usePasteProc) {
-        pasteTextProc.command = [
-          root.pasteScript, "paste-text", pasteTextProc.hash,
-          pasteTextProc.address, pasteTextProc.keys
-        ]
         pasteTextProc.stdinEnabled = true
         pasteTextProc.running = true
         usePasteProc = false
@@ -1203,6 +1300,9 @@ Item {
           event.accepted = true
         } else if (root.shortcutsOpen) {
           root.shortcutsOpen = false
+          event.accepted = true
+        } else if (root.picks.length) {
+          root.clearMarks()
           event.accepted = true
         } else if (root.opened) {
           root.dismiss()
@@ -1858,6 +1958,7 @@ Item {
                     }
                     Keys.onPressed: function (event) {
                       var ctrl = !!(event.modifiers & Qt.ControlModifier)
+                      var shift = !!(event.modifiers & Qt.ShiftModifier)
                       if (event.key === Qt.Key_Escape) {
                         if (root.pinPickerOpen)
                           root.closePinPicker()
@@ -1865,16 +1966,20 @@ Item {
                           root.closeSearch()
                         event.accepted = true
                       } else if (event.key === Qt.Key_Left) {
-                        root.select(-1)
+                        root.select(-1, shift)
                         event.accepted = true
                       } else if (event.key === Qt.Key_Right) {
-                        root.select(1)
+                        root.select(1, shift)
                         event.accepted = true
                       } else if (event.key === Qt.Key_Home) {
-                        root.selectAbsolute(0)
+                        root.selectAbsolute(0, shift)
                         event.accepted = true
                       } else if (event.key === Qt.Key_End) {
-                        root.selectAbsolute(displayModel.count - 1)
+                        root.selectAbsolute(displayModel.count - 1, shift)
+                        event.accepted = true
+                      } else if (event.key === Qt.Key_Down) {
+                        if (!event.isAutoRepeat)
+                          root.toggleMark()
                         event.accepted = true
                       } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
                         root.pasteSelected()
@@ -1883,7 +1988,7 @@ Item {
                         root.cycleKeep()
                         event.accepted = true
                       } else if (ctrl && event.key === Qt.Key_P) {
-                        if (event.modifiers & Qt.ShiftModifier)
+                        if (shift)
                           root.togglePinForDisplayIndex(root.selectedIndex, true)
                         else
                           root.quickPinSelected()
@@ -1916,6 +2021,19 @@ Item {
             id: trailingIcons
             spacing: 0
             height: 28
+
+            // Marks can be scrolled away or hidden by a search, so always show how many there are.
+            Text {
+              visible: root.picks.length > 0
+              height: parent.height
+              rightPadding: 8
+              text: root.picks.length + " selected"
+              textFormat: Text.PlainText
+              color: root.accent
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              verticalAlignment: Text.AlignVCenter
+            }
 
             // Same trailing slot: magnifier opens search; ✕ clears query while searching.
             Item {
@@ -2077,6 +2195,7 @@ Item {
             delegate: BorderSurface {
               id: card
               required property int index
+              required property string clipKey
               required property string entryType
               required property string previewText
               required property string fullText
@@ -2088,8 +2207,10 @@ Item {
               required property string board
               required property bool pinned
 
-              readonly property bool selected: index === root.selectedIndex
-              readonly property bool editingKind: selected && root.kindEditing
+              readonly property bool current: index === root.selectedIndex
+              readonly property int pickIndex: root.picks.indexOf(clipKey)
+              readonly property bool selected: root.picks.length ? pickIndex >= 0 : current
+              readonly property bool editingKind: current && root.kindEditing
               readonly property color titleInk: card.selected ? root.selectedText : root.foreground
               readonly property color ink: card.selected ? root.foreground : Util.alpha(root.foreground, 0.92)
               readonly property real contentInset: 2
@@ -2098,7 +2219,9 @@ Item {
               width: root.cardWidth
               height: root.cardHeight
               color: card.selected ? root.selectedBackground : root.cardBackground
-              borderSpec: card.selected ? root.selectedCardBorderSpec : root.cardBorderSpec
+              // Marked cards are filled, so the cursor needs a border that stands out on its own.
+              borderSpec: !card.current ? root.cardBorderSpec
+                  : root.picks.length ? root.cursorCardBorderSpec : root.selectedCardBorderSpec
               radius: root.cardRadius
               clip: true
 
@@ -2157,7 +2280,7 @@ Item {
                       elide: Text.ElideRight
                       MouseArea {
                         anchors.fill: parent
-                        enabled: card.selected && !card.editingKind
+                        enabled: card.current && !card.editingKind
                         // Let the card MouseArea own single-clicks; only steal doubles for rename.
                         propagateComposedEvents: true
                         onPressed: function (mouse) { mouse.accepted = false }
@@ -2264,13 +2387,36 @@ Item {
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.bodySmall
                   }
+
+                  // Paste order of a marked card.
+                  Rectangle {
+                    visible: card.pickIndex >= 0
+                    anchors.right: parent.right
+                    anchors.rightMargin: 8
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: Math.max(height, pickLabel.implicitWidth + 10)
+                    height: 20
+                    radius: root.controlRadius
+                    color: root.accent
+
+                    Text {
+                      id: pickLabel
+                      anchors.centerIn: parent
+                      text: String(card.pickIndex + 1)
+                      textFormat: Text.PlainText
+                      color: root.background
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.bodySmall
+                      font.weight: Font.Bold
+                    }
+                  }
                 }
               }
 
               // Card pin button sits above cardPointer so clicks toggle pin without triggering drag/paste.
               Rectangle {
                 id: cardPinBtn
-                visible: !card.editingKind && (card.pinned || card.selected || cardHover.hovered)
+                visible: !card.editingKind && (card.pinned || card.selected || card.current || cardHover.hovered)
                 anchors.top: parent.top
                 anchors.right: parent.right
                 anchors.topMargin: 8
@@ -2338,7 +2484,7 @@ Item {
                   root.beginCardDrag(card.index, pressX, pressY, card)
                 }
 
-                onClicked: {
+                onClicked: function (mouse) {
                   if (!History.shouldSelectOnCardClick(suppressClick)) {
                     suppressClick = false
                     return
@@ -2347,13 +2493,21 @@ Item {
                   root.commitKindEditIfNeeded()
                   if (History.shouldBlockCardDragAfterKindCommit(wasEditing))
                     root.blockCardDrag = true
-                  root.selectedIndex = card.index
-                  root.copySelected(false)
-                  if (History.shouldRestoreBarKeyFocusAfterCardSelect(root.kindEditing))
+                  root.clickCard(card.index, mouse.modifiers)
+                  // The bar ignores keys while search is open, so Enter needs the field focused.
+                  if (root.searchOpen)
+                    Qt.callLater(function () { searchField.forceActiveFocus() })
+                  else if (History.shouldRestoreBarKeyFocusAfterCardSelect(root.kindEditing))
                     root.restoreBarKeyFocus()
                 }
 
-                onDoubleClicked: root.pasteSelected()
+                onDoubleClicked: function (mouse) {
+                  // Two quick Shift/Ctrl clicks on one card are still picks, not a paste.
+                  if (mouse.modifiers & (Qt.ShiftModifier | Qt.ControlModifier))
+                    root.clickCard(card.index, mouse.modifiers)
+                  else
+                    root.pasteSelected()
+                }
 
                 onReleased: {
                   root.blockCardDrag = false
@@ -2554,7 +2708,7 @@ Item {
           anchors.topMargin: shortcutsPopup.contentTopInset
           anchors.rightMargin: shortcutsPopup.contentRightInset
           anchors.leftMargin: shortcutsPopup.contentLeftInset
-          spacing: 4
+          spacing: 1
 
           Text {
             text: "Shortcuts"
@@ -2565,6 +2719,8 @@ Item {
           Repeater {
             model: [
               { key: "← →", action: "Select" },
+              { key: "Shift+← →", action: "Range (or click)" },
+              { key: "↓", action: "Mark (or Ctrl+Click)" },
               { key: "Space", action: "Quick Look" },
               { key: "Enter", action: "Paste" },
               { key: "Ctrl+P", action: "Pin / unpin" },
@@ -2679,6 +2835,8 @@ Item {
             root.closePinPicker()
           else if (root.shortcutsOpen)
             root.shortcutsOpen = false
+          else if (root.picks.length)
+            root.clearMarks()
           else
             root.dismiss()
           event.accepted = true
@@ -2710,16 +2868,20 @@ Item {
           root.cycleBoard(1)
           event.accepted = true
         } else if (event.key === Qt.Key_Left) {
-          root.select(-1)
+          root.select(-1, shift)
           event.accepted = true
         } else if (event.key === Qt.Key_Right) {
-          root.select(1)
+          root.select(1, shift)
           event.accepted = true
         } else if (event.key === Qt.Key_Home) {
-          root.selectAbsolute(0)
+          root.selectAbsolute(0, shift)
           event.accepted = true
         } else if (event.key === Qt.Key_End) {
-          root.selectAbsolute(displayModel.count - 1)
+          root.selectAbsolute(displayModel.count - 1, shift)
+          event.accepted = true
+        } else if (event.key === Qt.Key_Down) {
+          if (!event.isAutoRepeat)
+            root.toggleMark()
           event.accepted = true
         } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
           root.pasteSelected()
